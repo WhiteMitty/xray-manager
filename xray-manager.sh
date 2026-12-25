@@ -1,10 +1,10 @@
 #!/bin/sh
 # shellcheck shell=bash
 
-readonly SCRIPT_VERSION="0.3.0"
+readonly SCRIPT_VERSION="0.3.1"
 readonly XRAY_MIN_VERSION="26.10.31"
 readonly SCHEME_NAMES="reality-raw reality-xhttp reality-split ss enc dual triple enc-split"
-ACTION=menu ASSUME_YES=0 FORCE=0 CLI_SCHEME='' CLI_CORE_TAG=''
+ACTION=menu ASSUME_YES=0 FORCE=0 CLI_SCHEME='' CLI_CORE_TAG='' CLI_MLDSA=0
 
 usage() {
     cat <<EOF
@@ -23,11 +23,14 @@ Xray Manager v$SCRIPT_VERSION
   --core-version 版本  选择 Xray 版本，可省略 --install
                        默认 latest，可指定 v$XRAY_MIN_VERSION 或更高版本
                        使用 SS-Rust 时仅保存此偏好
+  --mldsa65            安装时开启 ML-DSA-65 验证，需与 --yes 同用
+                       只选用证书链够长的伪装站点，方案须包含 REALITY
   --update             更新当前方案使用的组件，保留配置
   --update-cores       同 --update（旧命令）
   --nodes              查看分享链接。加 --yes 或重定向输出时列出全部链接
   --uninstall          卸载托管组件和配置
-  -y, --yes            跳过确认。覆盖已有安装还需 --force
+  -y, --yes            跳过确认，须同时指定操作（如 --install）
+                       覆盖已有安装还需 --force
   --force              仅限安装，跳过确认并允许覆盖已有安装
   -V, --version        显示脚本版本
   -h, --help           显示帮助
@@ -66,6 +69,7 @@ parse_args() {
                 ACTION=$cli_action ;;
             --yes|-y) ASSUME_YES=1 ;;
             --force) ASSUME_YES=1 FORCE=1 ;;
+            --mldsa65) CLI_MLDSA=1 ;;
             --scheme|--core-version)
                 if [ "$#" -lt 2 ]; then printf '%s 缺少参数。\n' "$1" >&2; return 1; fi
                 if [ "$1" = --scheme ]; then
@@ -91,8 +95,23 @@ parse_args() {
         fi
         ACTION=install
     fi
+    if [ "$CLI_MLDSA" = 1 ]; then
+        if [ "$ACTION" != menu ] && [ "$ACTION" != install ]; then
+            printf '%s 仅用于安装，不能与 --%s 同用。\n' '--mldsa65' "$ACTION" >&2; return 1
+        fi
+        if [ "$ASSUME_YES" != 1 ]; then
+            printf '%s\n' '--mldsa65 需与 --yes 同用。手动安装时，请在预览页开启 ML-DSA-65。' >&2; return 1
+        fi
+        case $CLI_SCHEME in
+            ss|enc|dual|enc-split) printf '%s\n' '--mldsa65 仅用于包含 REALITY 的方案。' >&2; return 1 ;;
+        esac
+        ACTION=install
+    fi
     if [ "$FORCE" = 1 ] && [ "$ACTION" != install ]; then
         printf '%s\n' '--force 仅用于安装。其他操作跳过确认请用 --yes。' >&2; return 1
+    fi
+    if [ "$ASSUME_YES" = 1 ] && [ "$ACTION" = menu ]; then
+        printf '%s\n' '--yes 须同时指定操作，例如 --install、--update 或 --uninstall。' >&2; return 1
     fi
     return 0
 }
@@ -133,6 +152,10 @@ readonly DEFAULT_BLOCK_DOMAIN=ping0.cc
 readonly SERVICE_USER="zxray"
 readonly MANAGED_TAG="# Managed by Xray Manager"
 readonly RC_QUIET=10
+# REALITY pads its reply to the size of the site's. With the ML-DSA-65 signature its
+# certificate needs 3509 bytes; behind a site that sends less, no client can connect.
+# Xray documents the limit as a certificate chain of more than 3500 bytes.
+readonly MLDSA_MIN_CHAIN=3500 MLDSA_SPLIT_REPLY=3544 MLDSA_JOINED_REPLY=3662
 IFS=' ' read -r -a SCHEMES <<< "$SCHEME_NAMES"
 readonly -a SCHEMES
 readonly DEFAULT_SNI_POOL=(c.6sc.co www.amazon.com drivers.amd.com a0.awsstatic.com d1.awsstatic.com
@@ -194,6 +217,9 @@ SNI_POOL_STAGED=0
 UPDATE_BG_PID='' UPDATE_BG_TMP=''
 NET_V4='' NET_V6=''
 SNI_BEST_MS=0
+SITE_NOTE='' SITE_WHY='' SITE_BRIEF='' SCAN_DIR='' REALITY_GAP=''
+SCAN_POOL=()
+declare -A SITE_CHAIN=() SITE_REPLY=()
 PARSE_ERR=''
 SERVICE_USER_CREATED=0
 NGINX_MODULE_LINE='' NGINX_SUPPORTS_E=0 NGINX_SUPPORTS_KEEPALIVE=0 NGINX_PROBE_ERR=''
@@ -406,6 +432,15 @@ fit_width() {
         return 0
     fi
     strip_ansi "$__fw_s" __fw_s
+    if (( __fw_max > 0 )) && [[ $__fw_s != *[!$'\x20'-$'\x7e']* ]]; then
+        # Links and keys run to thousands of ASCII characters. Cut them by offset.
+        if (( __fw_max < 8 )); then printf -v "$3" '%s' "${__fw_s:0:__fw_max}"; return 0; fi
+        __fw_tail=$(( (__fw_max - 3) - (__fw_max - 3) * 3 / 5 ))
+        [[ ${4:-} != end ]] || __fw_tail=0
+        __fw_head=$(( __fw_max - 3 - __fw_tail ))
+        printf -v "$3" '%s...%s' "${__fw_s:0:__fw_head}" "${__fw_s:${#__fw_s}-__fw_tail}"
+        return 0
+    fi
     local -a __fw_units=()
     ui_split_units "$__fw_s" __fw_units
     if (( __fw_max < 8 )); then
@@ -553,7 +588,7 @@ ui_field() {
     fi
     str_width "$prefix" pw
     str_width "$label" lw
-    (( col > lw )) || col=$(( lw + 1 ))
+    (( col > lw + 1 )) || col=$(( lw + 2 ))
     if (( UI_W - pw - col >= 12 )); then
         printf -v pad '%*s' $(( col - lw )) ''
         printf -v indent '%*s' $(( pw + col )) ''
@@ -595,12 +630,12 @@ ui_kv_words() {
     local label=$1 word line='' w
     shift
     for word in "$@"; do
-        str_width "$line $word" w
+        str_width "$line  $word" w
         if [[ -n $line ]] && (( w > UI_W - 2 - LABEL_W )); then
             ui_kv "$label" "$line"
             label='' line=''
         fi
-        line+=${line:+ }$word
+        line+=${line:+  }$word
     done
     ui_kv "$label" "$line"
 }
@@ -610,7 +645,7 @@ ui_option() {
     printf -v key '%*s' "$KEY_W" "$1"
     prefix="   $C_KEY$key$C_RESET  "
     str_width "$label" lw
-    (( col > lw )) || col=$(( lw + 1 ))
+    (( col > lw + 1 )) || col=$(( lw + 2 ))
     if (( cur )); then
         str_width "$desc" w
         w=$(( UI_W - 5 - KEY_W - col - w - 4 ))
@@ -783,10 +818,56 @@ ui_flush() {
     INPUT_DIRTY=0
     input_is_tty || return 0
     local _f _i
-    for (( _i=0; _i<32; _i++ )); do
-        IFS= read -r -s -n 64 -t 0.02 -u "$INPUT_FD" _f 2>/dev/null || break
+    # A share link can hold several thousand characters. Drain all of it.
+    for (( _i=0; _i<64; _i++ )); do
+        IFS= read -r -s -d '' -n 1024 -t 0.02 -u "$INPUT_FD" _f 2>/dev/null || break
     done
     return 0
+}
+
+# Ask the terminal to mark pasted text. A newline copied along with it can then
+# be told apart from the Enter key.
+tty_paste_marks() {
+    input_is_tty && ui_ansi_tty || return 0
+    if [[ $1 == on ]]; then printf '\e[?2004h' >&4; else printf '\e[?2004l' >&4; fi
+}
+
+# Read one marked paste in bulk, up to the end mark, and make it a single line.
+tty_read_paste() {
+    local __tp_text='' __tp_part __tp_rc __tp_idle=0 __tp_end=$'\e[201~'
+    while :; do
+        __tp_part='' __tp_rc=0
+        IFS= read -r -s -d '~' -t 1 -u "$INPUT_FD" __tp_part || __tp_rc=$?
+        (( __tp_rc == 0 || __tp_rc > 128 )) || input_eof
+        # Far beyond any valid value: keep reading for the end mark, stop storing.
+        (( ${#__tp_text} < 65536 )) || __tp_text=${__tp_text:0:32768}
+        __tp_text+=$__tp_part
+        if (( __tp_rc == 0 )); then
+            __tp_text+='~' __tp_idle=0
+            [[ $__tp_text != *"$__tp_end" ]] || { __tp_text=${__tp_text%"$__tp_end"}; break; }
+            continue
+        fi
+        check_input_session
+        # The end mark can be lost with the connection, or its last character with the
+        # timeout. Do not wait for it forever.
+        if [[ -n $__tp_part ]]; then __tp_idle=0
+        else
+            __tp_idle=$(( __tp_idle + 1 ))
+            if [[ $__tp_text == *"${__tp_end%?}" ]]; then __tp_text=${__tp_text%"${__tp_end%?}"}; break; fi
+            (( __tp_idle < 3 )) || break
+        fi
+    done
+    # Chat windows and terminals wrap long values. Links and keys hold no spaces,
+    # except in the name after #.
+    case ${2:-} in
+        link)
+            __tp_text=${__tp_text//[$'\r\n\t']/}
+            __tp_part=${__tp_text%%#*}
+            __tp_text=${__tp_part//[[:space:]]/}${__tp_text:${#__tp_part}} ;;
+        long|secret) __tp_text=${__tp_text//[[:space:]]/} ;;
+        *) __tp_text=${__tp_text//[$'\r\n\t']/ } ;;
+    esac
+    printf -v "$1" '%s' "${__tp_text//[[:cntrl:]]/}"
 }
 
 on_tstp() {
@@ -794,6 +875,7 @@ on_tstp() {
     read -r pgrp sid < <(awk '{sub(/^.*\) /, ""); print $3, $4}' "/proc/$pid/stat" 2>/dev/null) || return 0
     [[ $pgrp =~ ^[0-9]+$ && $sid =~ ^[0-9]+$ ]] && (( pgrp > 1 && pgrp != sid )) || return 0
     tui_cursor on
+    tty_paste_marks off
     tty_echo "${INPUT_TTY_STATE:-echo}"
     if [[ ${LOG_VIEW_ACTIVE:-0} == 1 ]]; then printf '\e[0m\e[?1049l' >&4; fi
     printf '\n  %s\n' 'zxray 将暂停。在本终端运行 jobs -l 查看作业，用 fg %作业号 恢复。' >&4
@@ -805,6 +887,7 @@ on_tstp() {
     if [[ ${LOG_VIEW_ACTIVE:-0} == 1 ]]; then printf '\e[?1049h\e[H\e[2J' >&4; fi
     tty_echo -echo
     tui_cursor off
+    tty_paste_marks on
     TUI_PREV_OK=0
     TUI_RESIZED=1
 }
@@ -834,6 +917,7 @@ check_input_session() {
             if [[ ${LOG_VIEW_ACTIVE:-0} == 1 ]]; then printf '\e[0m\e[?1049l' >&4 || :; fi
             tty_echo "$INPUT_TTY_STATE"
             tui_cursor on || :
+            tty_paste_marks off || :
         fi
         exit 143
     done
@@ -891,31 +975,125 @@ input_prompt() {
     fi
 }
 
+# Fit the text around the cursor into one row. Dots stand for a hidden beginning.
+edit_view() {
+    local __ev_room=$1 __ev_left=$2 __ev_right=$3 __ev_w
+    str_width "$__ev_left" __ev_w
+    if (( __ev_w > __ev_room )); then
+        # Every character takes at least one column, so cut by count before measuring.
+        (( ${#__ev_left} <= __ev_room )) || __ev_left=${__ev_left: -__ev_room}
+        str_width "$__ev_left" __ev_w
+        while (( __ev_w > __ev_room - 3 )); do __ev_left=${__ev_left:1}; str_width "$__ev_left" __ev_w; done
+        __ev_left=...$__ev_left __ev_w=$(( __ev_w + 3 ))
+    fi
+    __ev_right=${__ev_right:0:__ev_room-__ev_w}
+    str_width "$__ev_left$__ev_right" __ev_w
+    while (( __ev_w > __ev_room )); do __ev_right=${__ev_right%?}; str_width "$__ev_left$__ev_right" __ev_w; done
+    printf -v "$4" '%s' "$__ev_left"
+    printf -v "$5" '%s' "$__ev_right"
+}
+
+# Shorten a link to one row. Its start and its name say more than the raw last characters,
+# which are usually percent codes.
+link_view() {
+    local __lv_s=$1 __lv_max=$2 __lv_name='' __lv_w
+    str_width "$__lv_s" __lv_w
+    if (( __lv_w > __lv_max )) && [[ $__lv_s == *'#'?* ]]; then
+        __lv_name=${__lv_s#*'#'}
+        if [[ $__lv_name == *%* && ! $__lv_name =~ %([^0-9A-Fa-f]|.[^0-9A-Fa-f]|.?$) ]]; then
+            __lv_name=${__lv_name//\\/\\\\}
+            printf -v __lv_name '%b' "${__lv_name//%/\\x}"
+        fi
+        __lv_name=${__lv_name//[[:cntrl:]]/}
+        fit_width "$__lv_name" $(( __lv_max / 3 )) __lv_name end
+    fi
+    if [[ -z $__lv_name ]]; then fit_width "$__lv_s" "$__lv_max" "$3"; return 0; fi
+    str_width "$__lv_name" __lv_w
+    __lv_s=${__lv_s%%'#'*}
+    __lv_max=$(( __lv_max - __lv_w - 1 ))
+    str_width "$__lv_s" __lv_w
+    if (( __lv_w > __lv_max )); then
+        fit_width "$__lv_s" "$__lv_max" __lv_s end
+        [[ $__lv_s != *... ]] || __lv_s=${__lv_s%...}$C_DIM...$C_RESET
+    fi
+    printf -v "$3" '%s#%s' "$__lv_s" "$__lv_name"
+}
+
+# What the box below a long value says. Fails when the text cannot be one usable link.
+paste_note() {
+    local __pn_s=$1 __pn_kind='' __pn_rest
+    printf -v "$3" '%s' ''
+    [[ -n $__pn_s ]] || return 0
+    if [[ $2 != link ]]; then printf -v "$3" '共 %d 个字符，按回车确认' "${#__pn_s}"; return 0; fi
+    case $__pn_s in
+        vless://?*) __pn_kind=VLESS ;;
+        ss://?*) __pn_kind=SS ;;
+        # Someone may be typing the first few characters by hand.
+        v|vl|vle|vles|vless|vless:|vless:/|vless://|s|ss|ss:|ss:/|ss://|q|Q|b|B) return 0 ;;
+        *) printf -v "$3" '%s' '开头应为 ss:// 或 vless://，请重新粘贴'; return 1 ;;
+    esac
+    # "vless://" ends in "ss://", so one search finds both kinds.
+    __pn_rest=${__pn_s#*ss://}
+    if [[ $__pn_rest == *ss://* ]]; then
+        printf -v "$3" '%s' '这里有多条链接，请一次粘贴一条'; return 1
+    fi
+    printf -v "$3" '%s 链接，共 %d 个字符。按回车核对节点' "$__pn_kind" "${#__pn_s}"
+}
+
 draw_input_line() {
-    local prompt=$1 left=$2 right=$3 w room
+    local prompt=$1 left=$2 right=$3 mode=${4:-text} w room note='' color=$C_DIM count
     str_width "$prompt" w
-    room=$(( UI_W - w - 3 ))
-    if (( ${#left} > room )); then left=${left: -room}; fi
-    str_width "$left" w
-    while (( w > room )); do left=${left:1}; str_width "$left" w; done
-    right=${right:0:room-w}
-    str_width "$left$right" w
-    while (( w > room )); do right=${right%?}; str_width "$left$right" w; done
+    w=$(( w + 2 ))
+    room=$(( UI_W - w - 1 ))
+    case $mode in
+        secret)
+            # Show that something arrived, never the characters themselves.
+            count=$(( ${#left} + ${#right} )) left='' right=''
+            if (( count )); then
+                printf -v left '%*s' "$(( count < 8 ? count : 8 ))" ''
+                left=${left// /*} right="  ${C_DIM}共 $count 个字符$C_RESET"
+            fi ;;
+        link|long)
+            paste_note "$left$right" "$mode" note || color=$C_YELLOW
+            # Leave the middle out, unless the cursor is there.
+            if [[ -n $right ]]; then edit_view "$room" "$left" "$right" left right
+            elif [[ $mode == link ]]; then link_view "$left" "$room" left
+            else fit_width "$left" "$room" left; fi
+            str_width "$left" room
+            room=$(( w + room ))
+            str_width "$note" count
+            (( w + count <= UI_W )) || w=2
+            fit_width "$note" $(( UI_W - w )) note end
+            # Relative moves stay correct when the second row scrolls the screen.
+            printf '\r\e[2K  %s%s%s\n\r\e[2K%*s%s%s%s\e[1A\r\e[%dC' "$prompt" "$left" "$right" \
+                "$w" '' "$color" "$note" "$C_RESET" "$room" >&4
+            return 0 ;;
+        *) edit_view "$room" "$left" "$right" left right ;;
+    esac
     printf '\r\e[2K  %s%s\e7%s\e8' "$prompt" "$left" "$right" >&4
 }
 
 tty_edit_line() {
-    local prompt=$1 mode=$4 left=$3 right='' key saved rc=0
+    local prompt=$1 mode=$4 left=$3 right='' key saved rc=0 pasted='' queued=0
     saved=$(stty -g <&"$INPUT_FD") || return 1
     stty -echo -icanon min 1 time 0 susp undef <&"$INPUT_FD" || return 1
     trap on_tstp TSTP
     tui_cursor on
-    if [[ $mode == secret ]]; then printf '  %s' "$prompt" >&4
-    else input_prompt "$1" prompt; draw_input_line "$prompt" "$left" "$right"; fi
+    tty_paste_marks on
+    input_prompt "$1" prompt
+    draw_input_line "$prompt" "$left" "$right" "$mode"
     while :; do
         tui_read_key key edit
         case $key in
-            ENTER) break ;;
+            ENTER)
+                # Without paste marks a copied newline is already waiting behind the text.
+                # Keep the value on screen until Enter is pressed on its own.
+                [[ $mode == @(link|long|secret) && $queued == 1 && $(( ${#left} + ${#right} )) -ge 16 ]] || {
+                    # The rest of a burst has not been drawn yet. Leave the final value on screen.
+                    (( ! queued )) || draw_input_line "$prompt" "$left" "$right" "$mode"
+                    break
+                } ;;
+            PASTE) tty_read_paste pasted "$mode"; left+=$pasted ;;
             ESC) rc=1; break ;;
             q|Q) if [[ $mode == numeric ]]; then rc=1; break; fi; left+=$key ;;
             LEFT|$'\x02') right=${left: -1}$right; left=${left%?} ;;
@@ -924,26 +1102,28 @@ tty_edit_line() {
             END|$'\x05') left+=$right; right='' ;;
             BACKSPACE) left=${left%?} ;;
             DELETE) right=${right:1} ;;
-            $'\x15') left='' ;;
+            $'\x15') left=''; [[ $mode != link && $mode != long ]] || right='' ;;
             $'\x0b') right='' ;;
             RESIZE)
                 ui_measure
-                if [[ $mode != secret ]]; then
-                    printf '\r\e[2K' >&4
-                    input_prompt "$1" prompt
-                fi
+                printf '\r\e[J' >&4
+                input_prompt "$1" prompt
                 stty -echo -icanon min 1 time 0 susp undef <&"$INPUT_FD"
                 tui_cursor on ;;
+            ' ')
+                # Blanks from a wrapped line are not part of a link or key. A link's name may hold some.
+                [[ $mode == long || ( $mode == link && $left != *'#'* ) ]] || left+=$key ;;
             *) [[ ${#key} != 1 || $key == [[:cntrl:]] ]] || left+=$key ;;
         esac
-        # Redraw once at the end of a paste. Never paint private key material.
-        if [[ $mode != secret ]] && ! IFS= read -r -t 0 -u "$INPUT_FD"; then
-            draw_input_line "$prompt" "$left" "$right"
-        fi
+        # Redraw once at the end of a burst of keys.
+        if IFS= read -r -t 0 -u "$INPUT_FD"; then queued=1
+        else queued=0; draw_input_line "$prompt" "$left" "$right" "$mode"; fi
     done
     trap - TSTP
     tty_echo "$saved"
+    # Continue below the value. A long value also has a note row to clear.
     printf '\n' >&4
+    [[ $mode != link && $mode != long ]] || printf '\r\e[2K' >&4
     if (( rc )); then INPUT_DIRTY=1; return 1; fi
     printf -v "$2" '%s' "$left$right"
 }
@@ -980,11 +1160,18 @@ read_line() {
                 __rl_v+=$__rl_part
                 (( __rl_rc > 128 )) || break
             done
+            # A copied key pair spans several lines. Take those that arrived together.
+            while [[ -n $__rl_tty && -n $__rl_v ]] && IFS= read -r -s -t 0.2 -u "$INPUT_FD" __rl_part; do
+                __rl_v+=$__rl_part
+            done
             [[ -z $__rl_tty ]] || tty_echo "$__rl_tty"
             (( __rl_rc == 0 )) || input_eof
             check_input_session
             if [[ $__rl_mode == secret ]]; then printf '\n' >&4
-            elif [[ -z $__rl_v ]]; then __rl_v=$__rl_pre; fi
+            elif [[ -z $__rl_v ]]; then __rl_v=$__rl_pre
+            elif [[ $__rl_mode == link ]] && input_is_tty; then
+                plain_link_check "$__rl_v" || continue
+            fi
         fi
         __rl_v=${__rl_v#"${__rl_v%%[![:space:]]*}"}
         __rl_v=${__rl_v%"${__rl_v##*[![:space:]]}"}
@@ -1002,6 +1189,19 @@ read_line() {
 
 read_secret_line() { read_line "$1" "$2" '' secret; }
 
+# Without cursor control the link cannot be edited in place. Repeat its ends and size,
+# and go on only after another Enter.
+plain_link_check() {
+    local shown note answer
+    case $1 in q|Q|b|B) return 0 ;; esac
+    link_view "$1" $(( UI_W - 2 )) shown
+    if paste_note "$1" link note; then ui_note "$shown"
+    else ui_warn "$note"; return 1; fi
+    # The terminal driver itself cuts lines at 4095 bytes.
+    if (( ${#1} >= 4095 )); then ui_warn '链接达到终端单行上限，可能没有粘贴完整。'; fi
+    read_line "共 ${#1} 个字符。回车核对节点，n 重新粘贴：" answer '' numeric && [[ -z $answer || $answer == [yY] ]]
+}
+
 tui_read_key() {
     local __k='' __c='' __seq='' __rc __tty_state=''
     # The line editor and menus already own the terminal mode while reading.
@@ -1011,11 +1211,16 @@ tui_read_key() {
         [[ -z $__tty_state ]] || stty susp undef <&"$INPUT_FD" 2>/dev/null || true
     fi
     while :; do
-        check_input_session
+        # The check starts processes. While typed or pasted text is queued in the line
+        # editor, run it only before waiting and before acting on a control key.
+        [[ ${2:-} == edit ]] && IFS= read -r -t 0 -u "$INPUT_FD" || check_input_session
         if (( TUI_RESIZED )); then TUI_RESIZED=0; __k=RESIZE; break; fi
-        __rc=0
-        IFS= read -rsn1 -t 1 -u "$INPUT_FD" __k || __rc=$?
-        check_input_session
+        __rc=0 __k=''
+        # A key that lands just as the wait runs out is delivered together with the timeout
+        # status. -N also hands over a newline as data, so that Enter can be told from nothing.
+        IFS= read -rsN1 -t 1 -u "$INPUT_FD" __k || __rc=$?
+        (( __rc <= 128 )) || [[ -z $__k ]] || __rc=0
+        [[ ${2:-} == edit && $__rc == 0 && $__k == [[:print:]] ]] || check_input_session
         if (( __rc > 128 )); then
             if (( ! TUI_RESIZED )) && [[ ${2:-} == timed ]]; then __k=TICK; break; fi
             continue
@@ -1027,10 +1232,9 @@ tui_read_key() {
     case $__k in
         $'\x1a') on_tstp; [[ -z $__tty_state ]] || tty_echo "$__tty_state"; TUI_RESIZED=0; __k=RESIZE ;;
         $'\e')
-            __rc=0
-            IFS= read -rsn1 -t 0.1 -u "$INPUT_FD" __c || __rc=$?
+            IFS= read -rsN1 -t 0.1 -u "$INPUT_FD" __c || true
             if [[ $__c == '[' || $__c == O ]]; then
-                while IFS= read -rsn1 -t 0.05 -u "$INPUT_FD" __c; do
+                while __c=''; IFS= read -rsN1 -t 0.05 -u "$INPUT_FD" __c || [[ -n $__c ]]; do
                     __seq+=$__c
                     (( ${#__seq} < 16 )) || break
                     [[ $__c != [A-Za-z~] ]] || break
@@ -1038,6 +1242,9 @@ tui_read_key() {
                 case $__seq in
                     A) __k=UP ;; B) __k=DOWN ;; C) __k=RIGHT ;; D) __k=LEFT ;;
                     H|1~|7~) __k=HOME ;; F|4~|8~) __k=END ;; 5~) __k=PGUP ;; 6~) __k=PGDN ;; 3~) __k=DELETE ;;
+                    200~)
+                        # Letters of a pasted text must not act as menu keys.
+                        if [[ ${2:-} == edit ]]; then __k=PASTE; else tty_read_paste __c; __k=NONE; fi ;;
                     *) __k=NONE ;;
                 esac
             else
@@ -1316,6 +1523,7 @@ tui_menu() {
     TUI_TOP=0
     tty_echo -echo
     tui_cursor off
+    tty_paste_marks on
     while :; do
         if (( __tm_build )); then
             # A confirmation caller can test this menu in a conditional, where
@@ -1447,6 +1655,7 @@ tui_confirm() {
         if (( redraw )); then
             tty_echo -echo
             tui_cursor off
+            tty_paste_marks on
             wrap_text "$p" "$(( UI_W - 2 ))" wrapped
             while IFS= read -r line; do printf '\r\e[2K  %s\n' "$line" >&4; done <<< "$wrapped"
             wrap_text "$hint" "$(( UI_W - 2 ))" wrapped
@@ -1476,11 +1685,24 @@ tui_confirm() {
     (( sel ))
 }
 
+# A question too long for one line breaks between its sentences, not inside one.
+ask_lines() {
+    local __al_text=$1 __al_w
+    str_width "$__al_text" __al_w
+    if (( __al_w > UI_W - 2 )); then
+        __al_text=${__al_text//。/。$'\n'}
+        __al_text=${__al_text//？/？$'\n'}
+        __al_text=${__al_text%$'\n'}
+    fi
+    printf -v "$2" '%s' "$__al_text"
+}
+
 ask_yes() {
-    local a
+    local a question
     (( ASSUME_YES )) && return 0
-    if (( TUI && UI_W >= 40 && UI_H >= 12 )); then tui_confirm "$1" 1; return; fi
-    ui_line "$1"
+    ask_lines "$1" question
+    if (( TUI && UI_W >= 40 && UI_H >= 12 )); then tui_confirm "$question" 1; return; fi
+    ui_line "$question"
     ui_note '回车选「是」，q/Esc 取消。'
     while :; do
         read_line '[Y/n]：' a '' numeric || return 1
@@ -1493,10 +1715,11 @@ ask_yes() {
 }
 
 ask_no() {
-    local a
+    local a question
     (( ASSUME_YES )) && return 0
-    if (( TUI && UI_W >= 40 && UI_H >= 12 )); then tui_confirm "$1" 0; return; fi
-    ui_line "$1"
+    ask_lines "$1" question
+    if (( TUI && UI_W >= 40 && UI_H >= 12 )); then tui_confirm "$question" 0; return; fi
+    ui_line "$question"
     ui_note '回车选「否」，q/Esc 取消。'
     while :; do
         read_line '[y/N]：' a '' numeric || return 1
@@ -1812,32 +2035,32 @@ nonpublic_decoy_ip() {
     esac
 }
 
+# All addresses of a host. The core may dial any of them, also a family this machine has no
+# address for: 127.0.0.1 always works.
 resolve_host_ips() {
-    local h=$1 strict=${2:-0} rows extra
+    local h=$1 strict=${2:-0} rows extra=''
     if ip_key "$h" >/dev/null; then printf '%s\n' "$h"; return 0; fi
     valid_domain "$h" || return 1
-    if [[ $strict == 1 ]]; then
-        # Query NSS without AI_ADDRCONFIG, even on single-stack hosts and older glibc.
-        if [[ $(LC_ALL=C getent --help 2>/dev/null) == *--no-addrconfig* ]]; then
-            rows=$(timeout -k 1 4 getent --no-addrconfig ahosts "$h" 2>/dev/null) || return 1
-        else
-            rows=$(timeout -k 1 4 perl -MSocket=AF_UNSPEC,SOCK_STREAM,NI_NUMERICHOST,NI_NUMERICSERV,getaddrinfo,getnameinfo -e '
-                my ($error, @results) = getaddrinfo($ARGV[0], undef, {family => AF_UNSPEC, socktype => SOCK_STREAM, flags => 0});
-                exit 1 if $error || !@results;
-                for my $result (@results) {
-                    my ($err, $addr) = getnameinfo($result->{addr}, NI_NUMERICHOST | NI_NUMERICSERV);
-                    exit 1 if $err;
-                    print "$addr\n";
-                }' "$h" 2>/dev/null) || return 1
-        fi
-        [[ -n $rows ]] || return 1
-        awk 'NF {print $1}' <<< "$rows" | sort -u
-        return
+    # Query NSS without AI_ADDRCONFIG, even on single-stack hosts and older glibc.
+    if [[ $(LC_ALL=C getent --help 2>/dev/null) == *--no-addrconfig* ]]; then
+        rows=$(timeout -k 1 4 getent --no-addrconfig ahosts "$h" 2>/dev/null) || rows=''
+    else
+        rows=$(timeout -k 1 4 perl -MSocket=AF_UNSPEC,SOCK_STREAM,NI_NUMERICHOST,NI_NUMERICSERV,getaddrinfo,getnameinfo -e '
+            my ($error, @results) = getaddrinfo($ARGV[0], undef, {family => AF_UNSPEC, socktype => SOCK_STREAM, flags => 0});
+            exit 1 if $error || !@results;
+            for my $result (@results) {
+                my ($err, $addr) = getnameinfo($result->{addr}, NI_NUMERICHOST | NI_NUMERICSERV);
+                exit 1 if $err;
+                print "$addr\n";
+            }' "$h" 2>/dev/null) || rows=''
     fi
-    rows=$(timeout -k 1 4 getent ahosts "$h" 2>/dev/null) || rows=''
-    # ahosts may suppress IPv6 via AI_ADDRCONFIG; hosts also checks AAAA.
-    extra=$(timeout -k 1 4 getent hosts "$h" 2>/dev/null) || extra=''
-    [[ -n $rows || -n $extra ]] || return 1
+    if [[ -z $rows ]]; then
+        [[ $strict != 1 ]] || return 1
+        # A landing need not answer for both families. Take what the system resolver has.
+        rows=$(timeout -k 1 4 getent ahosts "$h" 2>/dev/null) || rows=''
+        extra=$(timeout -k 1 4 getent hosts "$h" 2>/dev/null) || extra=''
+        [[ -n $rows || -n $extra ]] || return 1
+    fi
     printf '%s\n%s\n' "$rows" "$extra" | awk 'NF {print $1}' | sort -u
 }
 
@@ -1856,7 +2079,7 @@ safe_remote_target() {
         checked=1
         original_key=$key
         if [[ -n $family && $original_key == v"$family":* ]]; then family_found=1; fi
-        if [[ $strict == 1 && $key == v6:64:ff9b:0:0:0:0:* ]]; then
+        if [[ $key == v6:64:ff9b:0:0:0:0:* ]]; then
             # RFC 6052 embeds the IPv4 destination in the final two hextets.
             a=::ffff:${key#v6:64:ff9b:0:0:0:0:}
             key=$(ip_key "$a") || { PARSE_ERR="无法核实 $h 的 NAT64 地址"; return 1; }
@@ -1974,50 +2197,62 @@ valid_raw_key() {
 
 keypair_public() {
     local algorithm=$1 private=$2 pubbytes=32
-    [[ $algorithm != mlkem768 ]] || pubbytes=1184
-    # Wrap the raw private key in PKCS#8 (RFC 8410 / RFC 9935). The raw
+    case $algorithm in mlkem768) pubbytes=1184 ;; mldsa65) pubbytes=1952 ;; esac
+    # Wrap the raw private key in PKCS#8 (RFC 8410 / RFC 9935 / RFC 9881). The raw
     # public key is the final BIT STRING payload of SubjectPublicKeyInfo.
     {
-        if [[ $algorithm == mlkem768 ]]; then
-            printf '\x30\x54\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x04\x02\x04\x42\x80\x40'
-        else
-            printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'
-        fi
+        case $algorithm in
+            mlkem768) printf '\x30\x54\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x04\x02\x04\x42\x80\x40' ;;
+            mldsa65) printf '\x30\x34\x02\x01\x00\x30\x0b\x06\x09\x60\x86\x48\x01\x65\x03\x04\x03\x12\x04\x22\x80\x20' ;;
+            *) printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20' ;;
+        esac
         b64_decode_relaxed "$private" 1
     } | openssl pkey -inform DER -pubout -outform DER 2>/dev/null |
         tail -c "$pubbytes" | base64 | tr -d '\r\n=' | tr '+/' '-_'
 }
 
-verify_mlkem_pair() {
-    local xray=$1 private=$2 public=$3 server_port client_port uuid cfg child i rows status='' ready=0
-    server_port=$(random_free_port) || return 1
-    for i in {1..5}; do
-        client_port=$(random_free_port) || return 1
-        [[ $client_port == "$server_port" ]] || break
+# An outbound that refuses everything. Xray 26.12.22 deprecated "blackhole" in favour of a
+# freedom outbound with a blocking firewall rule; older cores only know the former.
+block_outbound_json() {
+    local version=$1 tag=$2 reply=${3:-}
+    if ver_ge "$version" 26.12.22; then
+        jq -cn --arg tag "$tag" --arg reply "$reply" '{tag:$tag, protocol:"freedom", settings:{firewall:[
+            {action:"block", delay:"0", logLevel:"none"} + (if $reply == "" then {} else {reply:{type:$reply}} end)]}}'
+    else
+        jq -cn --arg tag "$tag" --arg reply "$reply" '{tag:$tag, protocol:"blackhole"}
+            + (if $reply == "" then {} else {settings:{response:{type:$reply}}} end)'
+    fi
+}
+
+# Leave in $1 the words that run program $2 without root, or the program alone where that does
+# not work. The ID must be unused. "nobody" would let Nginx workers read the private keys that
+# these tests hold in memory. systemd leaves 60706-61183 free and hands out the range above it.
+unprivileged() {
+    local -n __up_cmd=$1
+    local __up_id
+    for __up_id in {61101..61109}; do
+        if getent passwd "$__up_id" >/dev/null 2>&1 || getent group "$__up_id" >/dev/null 2>&1 ||
+            pgrep -u "$__up_id" >/dev/null 2>&1; then continue; fi
+        __up_cmd=(setpriv --reuid="$__up_id" --regid="$__up_id" --clear-groups --no-new-privs -- "$2")
+        ! timeout -k 1 5 "${__up_cmd[@]}" version >/dev/null 2>&1 3>&- 4>&- 5>&- 8>&- 9>&- || return 0
+        break
     done
-    [[ $client_port != "$server_port" ]] || return 1
-    uuid=$(new_uuid) && [[ -n $uuid ]] || return 1
-    # Feed a single, private test configuration to the selected Xray over stdin.
-    # Both listeners use loopback; every possible exit is either blackholed or
-    # returns a local HTTP 403. A 403 can only follow a successful VLESS handshake.
-    cfg=$(jq -cn --rawfile seed <(printf '%s' "$private") --arg pub "$public" --arg id "$uuid" \
-        --argjson c "$client_port" --argjson s "$server_port" '{
-        log:{loglevel:"none"},
-        inbounds:[
-            {tag:"probe",listen:"127.0.0.1",port:$c,protocol:"tunnel",settings:{address:"127.0.0.1",port:80,network:"tcp"}},
-            {tag:"verify",listen:"127.0.0.1",port:$s,protocol:"vless",
-             settings:{clients:[{id:$id}],decryption:("mlkem768x25519plus.native.0s."+$seed)}}],
-        outbounds:[
-            {tag:"closed",protocol:"blackhole"},
-            {tag:"link",protocol:"vless",settings:{address:"127.0.0.1",port:$s,id:$id,
-             encryption:("mlkem768x25519plus.native.1rtt."+$pub)}},
-            {tag:"answer",protocol:"blackhole",settings:{response:{type:"http"}}}],
-        routing:{rules:[
-            {type:"field",inboundTag:["probe"],outboundTag:"link"},
-            {type:"field",inboundTag:["verify"],outboundTag:"answer"}]}}') || return 1
-    "$xray" run -format json -config stdin: <<< "$cfg" >/dev/null 2>&1 3>&- 4>&- 5>&- 8>&- 9>&- &
+    __up_cmd=("$2")
+}
+
+# Start one private Xray over stdin with an inbound and a matching outbound on loopback.
+# Every possible exit is closed or returns a local HTTP 403, and a 403 can only follow a
+# complete handshake. A REALITY debug log, when given, settles the result sooner.
+loopback_handshake() {
+    local xray=$1 cfg=$2 server_port=$3 client_port=$4 limit=$5 log=${6:-} child probe i rows status='' ready=0 bin
+    local -a core_cmd=()
+    # A new core still lies in a directory only root can enter. Its open descriptor works for all.
+    exec {bin}< "$xray" || return 1
+    unprivileged core_cmd "/proc/self/fd/$bin"
+    "${core_cmd[@]}" run -format json -config stdin: <<< "$cfg" >"${log:-/dev/null}" 2>&1 3>&- 4>&- 5>&- 8>&- 9>&- &
     child=$!
-    for i in {1..12}; do
+    exec {bin}<&-
+    for i in {1..25}; do
         kill -0 "$child" 2>/dev/null || break
         rows=$(listeners tcp "$server_port") || break
         if listeners_only_pid "$rows" "$child"; then
@@ -2027,24 +2262,125 @@ verify_mlkem_pair() {
         sleep 0.2
     done
     if (( ready )); then
-        status=$(curl -q --noproxy '*' --max-time 5 -s -o /dev/null -w '%{http_code}' \
-            "http://127.0.0.1:$client_port/") || status=''
+        curl -q --noproxy '*' --max-time "$limit" -s -o /dev/null -w '%{http_code}' \
+            "http://127.0.0.1:$client_port/" > "$STAGE/loopback.status" 2>/dev/null 3>&- 4>&- 5>&- 8>&- 9>&- &
+        probe=$!
+        while kill -0 "$probe" 2>/dev/null; do
+            if [[ -n $log ]]; then
+                # The client finishes only after it has accepted the certificate.
+                if grep -Fq 'hs.readClientFinished() err: <nil>' "$log"; then status=403; break; fi
+                if grep -Eq 'hs\.(handshake\(\) err: .*padding: -[0-9]|readClientFinished\(\) err: .*bad certificate)' "$log"; then status=000; break; fi
+            fi
+            sleep 0.1
+        done
+        if [[ -z $status ]]; then status=$(<"$STAGE/loopback.status") || status=''; fi
         kill -0 "$child" 2>/dev/null || status=''
+        kill -KILL "$probe" 2>/dev/null || true
+        wait "$probe" 2>/dev/null || true
+        rm -f -- "$STAGE/loopback.status"
     fi
     kill -KILL "$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
     [[ $status == 403 ]]
 }
 
+# A different free port for each variable named, for loopback_handshake.
+loopback_ports() {
+    local __lp_name __lp_port __lp_try __lp_seen=' '
+    for __lp_name in "$@"; do
+        for __lp_try in {1..5}; do
+            __lp_port=$(random_free_port) || return 1
+            [[ $__lp_seen == *" $__lp_port "* ]] || break
+        done
+        [[ $__lp_seen != *" $__lp_port "* ]] || return 1
+        __lp_seen+="$__lp_port "
+        printf -v "$__lp_name" '%d' "$__lp_port"
+    done
+}
+
+verify_mlkem_pair() {
+    local xray=$1 private=$2 public=$3 server_port client_port uuid version closed answer cfg
+    loopback_ports server_port client_port || return 1
+    uuid=$(new_uuid) && [[ -n $uuid ]] || return 1
+    version=$(xray_version_of "$xray") || return 1
+    closed=$(block_outbound_json "$version" closed) && answer=$(block_outbound_json "$version" answer http) || return 1
+    cfg=$(jq -cn --rawfile seed <(printf '%s' "$private") --arg pub "$public" --arg id "$uuid" \
+        --argjson c "$client_port" --argjson s "$server_port" --argjson closed "$closed" --argjson answer "$answer" '{
+        log:{loglevel:"none"},
+        inbounds:[
+            {tag:"probe",listen:"127.0.0.1",port:$c,protocol:"tunnel",settings:{address:"127.0.0.1",port:80,network:"tcp"}},
+            {tag:"verify",listen:"127.0.0.1",port:$s,protocol:"vless",
+             settings:{clients:[{id:$id}],decryption:("mlkem768x25519plus.native.0s."+$seed)}}],
+        outbounds:[
+            $closed,
+            {tag:"link",protocol:"vless",settings:{address:"127.0.0.1",port:$s,id:$id,
+             encryption:("mlkem768x25519plus.native.1rtt."+$pub)}},
+            $answer],
+        routing:{rules:[
+            {type:"field",inboundTag:["probe"],outboundTag:"link"},
+            {type:"field",inboundTag:["verify"],outboundTag:"answer"}]}}') || return 1
+    loopback_handshake "$xray" "$cfg" "$server_port" "$client_port" 5
+}
+
+# Let the selected core shake hands with itself, using this draft's site and keys. Size
+# checks cannot foresee every site; this can. REALITY_GAP becomes the number of missing
+# bytes, or "pair" when the client refuses the signature made with the server's seed.
+reality_selftest() {
+    local xray=$1 server_port client_port gate_port uuid version closed answer strategy cfg log=$STAGE/reality-selftest.log rc=0
+    REALITY_GAP=''
+    loopback_ports server_port client_port gate_port || return 1
+    # Behind Xray's own gate the outbound setting decides which of the site's addresses is used.
+    strategy=$(outbound_xray_strategy "$(st .outbound)") || return 1
+    uuid=$(new_uuid) && [[ -n $uuid ]] || return 1
+    version=$(xray_version_of "$xray") || return 1
+    closed=$(block_outbound_json "$version" closed) && answer=$(block_outbound_json "$version" answer http) || return 1
+    cfg=$(jq -ce --arg id "$uuid" --argjson c "$client_port" --argjson s "$server_port" --argjson g "$gate_port" \
+        --arg strategy "$strategy" --argjson closed "$closed" --argjson answer "$answer" '
+        .reality as $r | ($r.short_ids[0] // $r.short_id) as $sid | (($r.mldsa65 // 0) == 1) as $pq | ($r.guard == "xray") as $gate | {
+        log:{loglevel:"warning"},
+        inbounds:[
+            (if $gate then {tag:"reality-gate",listen:"127.0.0.1",port:$g,protocol:"tunnel",settings:{address:"127.0.0.1",port:443,network:"tcp"},
+             sniffing:{enabled:true,destOverride:["tls"],routeOnly:false}} else empty end),
+            {tag:"probe",listen:"127.0.0.1",port:$c,protocol:"tunnel",settings:{address:"127.0.0.1",port:80,network:"tcp"}},
+            {tag:"verify",listen:"127.0.0.1",port:$s,protocol:"vless",
+             settings:{clients:[{id:$id,flow:"xtls-rprx-vision"}],decryption:"none"},
+             streamSettings:{method:"raw",security:"reality",realitySettings:({show:true,
+                target:(if $gate then "127.0.0.1:\($g)" else $r.sni+":443" end),
+                serverNames:[$r.sni],privateKey:$r.private_key,shortIds:[$sid],minClientVer:"0.0.0"}
+                + (if $pq then {mldsa65Seed:$r.mldsa65_seed} else {} end))}}],
+        outbounds:[
+            $closed,
+            {tag:"link",protocol:"vless",settings:{address:"127.0.0.1",port:$s,id:$id,flow:"xtls-rprx-vision",encryption:"none"},
+             streamSettings:{method:"raw",security:"reality",realitySettings:({serverName:$r.sni,fingerprint:"chrome",
+                publicKey:$r.public_key,shortId:$sid,spiderX:"/"}
+                + (if $pq then {mldsa65Verify:$r.mldsa65_verify} else {} end))}},
+            (if $gate then {tag:"reality-fallback",protocol:"freedom",streamSettings:{sockopt:{domainStrategy:$strategy}}} else empty end),
+            $answer],
+        routing:{rules:[
+            (if $gate then {type:"field",inboundTag:["reality-gate"],domain:["full:"+$r.sni],network:"tcp",outboundTag:"reality-fallback"} else empty end),
+            {type:"field",inboundTag:["probe"],outboundTag:"link"},
+            {type:"field",inboundTag:["verify"],outboundTag:"answer"}]}} | .log.loglevel = "info"' "$DRAFT") || return 1
+    # The core first watches the site for five seconds, sometimes twice.
+    loopback_handshake "$xray" "$cfg" "$server_port" "$client_port" 16 "$log" || rc=1
+    if (( rc )); then
+        REALITY_GAP=$(sed -n 's/.*hs\.handshake() err: .*padding: -\([0-9]\{1,\}\).*/\1/p' "$log" | head -n 1) || REALITY_GAP=''
+        if [[ -z $REALITY_GAP ]] && grep -q 'hs\.readClientFinished() err: .*bad certificate' "$log"; then REALITY_GAP=pair; fi
+        # Session secrets stay out of the step log.
+        sed -n 's/^REALITY remoteAddr: [^[:space:]]*[[:space:]]\{1,\}\(hs\..* err: .*\)$/REALITY \1/p; /[Ff]ailed\|MITM/p' "$log" | tail -n 5 >> "$STEP_LOG" || true
+    fi
+    rm -f -- "$log"
+    return "$rc"
+}
+
 store_keypair() {
     # Both fields are written in one atomic draft replacement. Pass the
     # private value through a pipe, never as an external process argument.
     local protocol=$1 private=$2 public=$3 settings=${4:-null}
-    if [[ $protocol == reality ]]; then
-        st_filter --rawfile priv <(printf '%s' "$private") --arg pub "$public" '.reality += {private_key:$priv, public_key:$pub}'
-    else
-        st_filter --rawfile priv <(printf '%s' "$private") --arg pub "$public" --argjson settings "$settings" '.enc += ($settings + {server_key:$priv, client_key:$pub})'
-    fi
+    case $protocol in
+        reality) st_filter --rawfile priv <(printf '%s' "$private") --arg pub "$public" '.reality += {private_key:$priv, public_key:$pub}' ;;
+        mldsa) st_filter --rawfile priv <(printf '%s' "$private") --arg pub "$public" '.reality += {mldsa65_seed:$priv, mldsa65_verify:$pub}' ;;
+        *) st_filter --rawfile priv <(printf '%s' "$private") --arg pub "$public" --argjson settings "$settings" '.enc += ($settings + {server_key:$priv, client_key:$pub})' ;;
+    esac
 }
 
 set_custom_keypair() {
@@ -2053,6 +2389,11 @@ set_custom_keypair() {
     CREDENTIAL_ERR='' CREDENTIAL_NOTE=''
     case $protocol in
         reality) scheme_has_reality "$(scheme)" || { CREDENTIAL_ERR='当前方案没有 REALITY 入站。'; return 1; } ;;
+        mldsa)
+            scheme_has_reality "$(scheme)" || { CREDENTIAL_ERR='当前方案没有 REALITY 入站。'; return 1; }
+            algorithm=mldsa65 public_bytes=1952
+            # Xray refuses to start when both private values are the same.
+            [[ $private != "$(st .reality.private_key)" ]] || { CREDENTIAL_ERR='Seed 不能和 REALITY 私钥相同。'; return 1; } ;;
         enc)
             needs_enc_keys || { CREDENTIAL_ERR='当前方案没有启用 VLESS-ENC。'; return 1; }
             if [[ $private == *.* || $public == *.* ]]; then
@@ -2076,11 +2417,16 @@ set_custom_keypair() {
         *) CREDENTIAL_ERR='无法识别密钥协议。'; return 1 ;;
     esac
     if ! valid_raw_key "$private" "$private_bytes" || ! valid_raw_key "$public" "$public_bytes"; then
-        CREDENTIAL_ERR="$(auth_label "$algorithm") 需要无填充的 Base64URL 密钥，私钥 $private_bytes 字节，公钥 $public_bytes 字节。"
+        if [[ $algorithm == mldsa65 ]]; then CREDENTIAL_ERR="Seed 应为 43 个字符，Verify 应为 2603 个字符。现在是 ${#private} 和 ${#public} 个，请重新粘贴。"
+        else CREDENTIAL_ERR="$(auth_label "$algorithm") 需要无填充的 Base64URL 密钥，私钥 $private_bytes 字节，公钥 $public_bytes 字节。"; fi
         return 1
     fi
     if derived=$(keypair_public "$algorithm" "$private") && [[ -n $derived ]]; then
-        [[ $derived == "$public" ]] || { CREDENTIAL_ERR='公钥与私钥不配对，请核对后重新输入。'; return 1; }
+        if [[ $derived != "$public" ]]; then
+            CREDENTIAL_ERR='公钥与私钥不配对，请核对后重新输入。'
+            [[ $algorithm != mldsa65 ]] || CREDENTIAL_ERR='Seed 和 Verify 不是同一对，请核对后重新粘贴。'
+            return 1
+        fi
     elif [[ $algorithm == mlkem768 ]]; then
         local ver
         if ver=$(xray_version_of "$XRAY_BIN") && ver_ge "$ver" "$XRAY_MIN_VERSION"; then
@@ -2090,6 +2436,9 @@ set_custom_keypair() {
         else
             CREDENTIAL_NOTE='已暂存 ML-KEM 密钥。应用时将用选定的 Xray 核验配对。'
         fi
+    elif [[ $algorithm == mldsa65 ]]; then
+        # Deriving it needs OpenSSL 3.5. The REALITY self-test checks the pair otherwise.
+        CREDENTIAL_NOTE='已暂存密钥对。应用时会用一次真实握手核验是否配对。'
     else
         CREDENTIAL_ERR='本机 OpenSSL 无法从 X25519 私钥派生公钥。'; return 1
     fi
@@ -2193,14 +2542,17 @@ repair_std_dirs() {
     done <<< "$recorded"
 }
 
+# The optional owner is set while the copy is still private to root. A setgid parent directory
+# would otherwise lend its group to the file until a later chown.
 atomic_install() {
-    local src=$1 dest=$2 mode=${3:-600} tmp
+    local src=$1 dest=$2 mode=${3:-600} owner=${5:-} tmp
     if [[ ${4:-} != replace-link || ! -L $dest ]] && [[ -d $dest ]]; then
         die "写入目标是目录：$dest"; return 1
     fi
     make_dir "$(dirname -- "$dest")" || return 1
     tmp=$(mktemp "$dest.new.XXXXXX") || { die "无法创建临时文件：$dest"; return 1; }
-    if ! cp -- "$src" "$tmp" || ! chmod "$mode" "$tmp" || ! mv -fT -- "$tmp" "$dest"; then
+    if ! cp -- "$src" "$tmp" || { [[ -n $owner ]] && ! chown "$owner" "$tmp"; } ||
+        ! chmod "$mode" "$tmp" || ! mv -fT -- "$tmp" "$dest"; then
         rm -f -- "$tmp"
         die "无法写入 $dest"
     fi
@@ -2255,10 +2607,14 @@ detect_system() {
     fi
 }
 
-pkg_run() { (umask 022 && "$@") 3>&- 4>&- 5>&- 8>&- 9>&-; }
+# Output goes to a log, so a question could never be seen. Without a terminal it fails at once.
+pkg_run() { (umask 022 && "$@") </dev/null 3>&- 4>&- 5>&- 8>&- 9>&-; }
 
+# DEBIAN_FRONTEND only answers for debconf. dpkg itself asks when a configuration file it did
+# not install is in the way: keep that file.
 pkg_install() {
-    DEBIAN_FRONTEND=noninteractive pkg_run apt-get -o DPkg::Lock::Timeout=180 install -y -qq "$@"
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 pkg_run apt-get -o DPkg::Lock::Timeout=180 \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -y -qq "$@"
 }
 
 pkg_refresh() {
@@ -2369,7 +2725,7 @@ pkg_rollback_partial() {
         names+=("$name")
     done
     (( ${#targets[@]} )) || return 1
-    if in_list nginx-common "${names[@]}"; then nginx_deb_purge_safe "${names[@]}" || return 1; fi
+    nginx_deb_purge_safe "${names[@]}" || return 1
     # No solver or force option. A changed reverse dependency can still veto
     # removal under dpkg's lock. Leave unrelated pending triggers alone.
     local -a opts=(--no-triggers --refuse-depends,depends-version,remove-essential,remove-reinstreq --purge)
@@ -2385,7 +2741,9 @@ pkg_report_retained() {
     }
     while read -r p arch state; do
         [[ $state != not-installed ]] && in_list "$p" "$@" || continue
-        ui_warn "已保留 $p:$arch（$state），请用 dpkg --audit 核查。"
+        # dpkg --audit has nothing to say about an intact package.
+        if [[ $state == installed ]]; then ui_note "已保留 $p:$arch，不再需要时请自行卸载。"
+        else ui_warn "已保留 $p:$arch（$state），请用 dpkg --audit 核查。"; fi
     done <<< "$all"
 }
 
@@ -2427,14 +2785,10 @@ pkg_remove_safe() {
     for p in "${safe[@]}"; do
         [[ $'\n'$removed$'\n' == *$'\n'"$p"$'\n'* ]] || return 1
     done
-    for p in "${safe[@]}"; do
-        [[ ${p%%:*} == nginx-common ]] || continue
-        nginx_deb_purge_safe "${safe[@]}" || {
-            ui_warn '已保留 Nginx 软件包。请检查配置、日志和缓存目录中是否有需要保留的文件。'
-            return 1
-        }
-        break
-    done
+    nginx_deb_purge_safe "${safe[@]}" || {
+        ui_warn 'Nginx 目录里有不属于软件包的文件，清除软件包会一并删除，因此已保留。'
+        return 1
+    }
     # Pin the native/all architecture as well as the package name. dpkg must
     # not select a foreign replacement that appeared after the simulation.
     arch=$(dpkg --print-architecture) && [[ -n $arch ]] || return 1
@@ -2889,7 +3243,8 @@ fw_ufw() {
             if ((v6 ? 6 : 4) != family) next
             action=$i
             i++; if ($i == "IN") i++
-            if ($i != "Anywhere") next
+            # A source port or address stands in place of Anywhere. A rule for all ports adds the protocol.
+            if ($i != "Anywhere" && $i != "Anywhere/" proto) next
             if (action == "ALLOW") {
                 if (!exact) found=1
                 else if ($1 == r && !commented && !logged) found=1
@@ -3343,7 +3698,7 @@ resume_draft_lock() {
         while :; do
             rc=0; acquire_lock draft || rc=$?
             (( rc == 42 )) || break
-            ask_yes '另一项操作正在进行。保留当前选择并重试' || exit "$RC_QUIET"
+            ask_yes '另一项操作正在进行。保留当前选择并重试？' || exit "$RC_QUIET"
         done
         (( rc == 0 )) || return "$rc"
     else
@@ -3926,7 +4281,7 @@ tx_recover_if_needed() {
     marker=/proc/$BASHPID/fd/$marker_fd
     release_lock || exit 1
     ui_warn '发现上次操作留下的快照。'
-    if ! ask_yes '现在恢复到上次操作之前的状态'; then
+    if ! ask_yes '现在恢复到上次操作之前的状态？'; then
         fatal '需要先完成恢复，才能进行其他操作。'
     fi
     acquire_lock
@@ -4204,6 +4559,7 @@ run_child() {
         case $CHILD_RC in 0|130|143|"$RC_QUIET") CHILD_RC=$__rc_cancel ;; esac
     fi
     tty_echo "${INPUT_TTY_STATE:-echo}"
+    tty_paste_marks off
     CHILD_RUNNING=0
     trap - INT TERM HUP ERR
     for __rc_saved in "$__rc_int" "$__rc_term" "$__rc_hup" "$__rc_err"; do
@@ -4453,7 +4809,9 @@ probe_public_ip() {
     local family=$1 url addr
     shift
     for url in "$@"; do
-        addr=$(curl "-$family" -fsS --connect-timeout 3 --max-time 6 --max-filesize 128 "$url" 2>/dev/null) || continue
+        # A proxy from the environment or ~/.curlrc would answer with its own address.
+        addr=$(curl -q --noproxy '*' "-$family" --proto '=https' --proto-redir '=https' --tlsv1.2 -fsS \
+            --connect-timeout 3 --max-time 6 --max-filesize 128 "$url" 2>/dev/null) || continue
         addr=$(normalize_link "$addr")
         if "valid_ipv$family" "$addr" && ! unusable_endpoint_ip "$addr"; then
             printf '%s\n' "${addr,,}"
@@ -4461,6 +4819,24 @@ probe_public_ip() {
         fi
     done
     return 1
+}
+
+# Ubuntu prefers temporary IPv6 addresses for outgoing connections. They expire within days and
+# a link with one would die. Print the lasting address of the same interface and network instead.
+lasting_ipv6() {
+    local addr=$1 want key dev='' row a rest rows
+    if want=$(ip_key "$addr") && rows=$(timeout -k 1 3 ip -o -6 addr show scope global 2>/dev/null); then
+        while read -r _ row _ a rest; do
+            [[ " $rest " == *' temporary '* ]] && key=$(ip_key "${a%/*}") && [[ $key == "$want" ]] || continue
+            dev=$row; break
+        done <<< "$rows"
+        while [[ -n $dev ]] && read -r _ row _ a rest; do
+            [[ $row == "$dev" && ! " $rest " =~ \ (temporary|deprecated|tentative|dadfailed)\  ]] || continue
+            key=$(ip_key "${a%/*}") && [[ ${key%:*:*:*:*} == "${want%:*:*:*:*}" ]] || continue
+            addr=${a%/*}; break
+        done <<< "$rows"
+    fi
+    printf '%s' "$addr"
 }
 
 detect_public_ips() {
@@ -4473,6 +4849,7 @@ detect_public_ips() {
     fi
     NET_V4=$(probe_public_ip 4 https://api.ipify.org https://ipv4.icanhazip.com https://v4.ident.me) || NET_V4=''
     if [[ -n $ipv6_job ]] && wait "$ipv6_job"; then IFS= read -r NET_V6 < "$STAGE/public-ip-v6" || NET_V6=''; fi
+    [[ -z $NET_V6 ]] || NET_V6=$(lasting_ipv6 "$NET_V6")
     return 0
 }
 
@@ -4719,12 +5096,169 @@ sni_probe() (
         safe_remote_target "$d" 443 1 "$family" || { printf '%s\n' "$PARSE_ERR" > "$log"; return 1; }
     fi
     timeout -k 1 5 openssl s_client ${family:+"-$family"} -connect "$d:443" -servername "$d" -tls1_3 -alpn h2 \
-        -verify_hostname "$d" -verify_return_error </dev/null > "$log" 2>&1 3>&- 4>&- 5>&- 8>&- 9>&- &
+        -showcerts -verify_hostname "$d" -verify_return_error </dev/null > "$log" 2>&1 3>&- 4>&- 5>&- 8>&- 9>&- &
     probe_pid=$!
     wait "$probe_pid" || rc=$?
     probe_pid=''
     (( rc == 0 )) && grep -q 'ALPN protocol: h2' "$log"
 )
+
+# The chain as "xray tls ping" counts it: total DER bytes and number of certificates.
+cert_chain_stats() {
+    awk '
+        /^Certificate chain/ {chain=1; next}
+        /^Server certificate/ {chain=0}
+        /^-----BEGIN CERTIFICATE-----/ {body=chain; count+=chain; next}
+        /^-----END CERTIFICATE-----/ {body=0}
+        body {pads+=gsub(/=/, "="); chars+=length($0)}
+        END {if (!count) exit 1; printf "%d %d\n", chars*3/4-pads, count}' "$1"
+}
+
+# Measure the site's TLS 1.3 reply the way REALITY does: by record size, after offering what
+# Chrome offers. Sites may compress the certificate for Chrome, and OpenSSL would never show
+# that. Prints layout, bytes, cipher suite and key-exchange group, "retry" for a site without
+# X25519, or "bare" for one that skips the ChangeCipherSpec record. TLS 1.3 requires it after a
+# session ID like ours, and REALITY gives up without it. The key shares are placeholders: the
+# reply is measured, not decrypted.
+tls_reply_size() {
+    local rc=0
+    timeout -k 1 8 perl -e '
+        use strict; use warnings;
+        use Socket qw(getaddrinfo AF_UNSPEC AF_INET AF_INET6 SOCK_STREAM);
+        my ($host, $family) = @ARGV;
+        $SIG{ALRM} = sub { exit 3 }; alarm 6;
+        my %af = (4 => AF_INET, 6 => AF_INET6);
+        my ($err, @found) = getaddrinfo($host, 443, {family => $af{$family} // AF_UNSPEC, socktype => SOCK_STREAM});
+        my $sock;
+        for my $to ($err ? () : @found) {
+            last if socket($sock, $to->{family}, SOCK_STREAM, 0) && connect($sock, $to->{addr});
+            undef $sock;
+        }
+        exit 2 unless $sock;
+        sub v8 { pack "C/a*", $_[0] }
+        sub v16 { pack "n/a*", $_[0] }
+        sub ext { pack("n", $_[0]) . v16($_[1]) }
+        open my $rng, "<:raw", "/dev/urandom" or exit 2;
+        read($rng, my $r, 128) == 128 or exit 2;
+        my $x25519 = substr $r, 64, 32;
+        my $hybrid = "\0" x 1152 . substr($r, 96, 32) . $x25519;
+        my $hello = "\3\3" . substr($r, 0, 32) . v8(substr $r, 32, 32)
+            . v16(pack "n*", 0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x9c, 0x9d, 0x2f, 0x35)
+            . v8("\0") . v16(join "",
+                ext(0, v16("\0" . v16($host))), ext(23, ""), ext(0xff01, "\0"),
+                ext(10, v16(pack "n*", 0x11ec, 29, 23, 24)), ext(11, v8("\0")), ext(35, ""),
+                ext(16, v16(v8("h2") . v8("http/1.1"))), ext(5, "\1\0\0\0\0"),
+                ext(13, v16(pack "n*", 0x403, 0x804, 0x401, 0x503, 0x805, 0x501, 0x806, 0x601)), ext(18, ""),
+                ext(51, v16(pack("n", 0x11ec) . v16($hybrid) . pack("n", 29) . v16($x25519))),
+                ext(45, v8("\1")), ext(43, v8(pack "n*", 0x304, 0x303)),
+                ext(27, v8("\0\2")), ext(17613, v16(v8("h2"))));
+        $hello = "\1" . substr(pack("N", length $hello), 1) . $hello;
+        syswrite($sock, "\x16\3\1" . v16($hello)) or exit 3;
+        my ($buf, $n, $cipher, $group) = ("", 0, 0, 0);
+        while (sysread $sock, $buf, 16384, length $buf) {
+            while (length $buf >= 5) {
+                my ($type, $size) = unpack "Cxxn", $buf;
+                if ($n >= 2) {
+                    exit 4 if $type != 23;
+                    # The certificate has its own record, or shares one with the rest of the reply.
+                    if ($n == 3 || $size + 5 > 512) {
+                        printf "%s %d %x %x\n", $n == 3 ? "split" : "joined", $size + 5, $cipher, $group;
+                        exit 0;
+                    }
+                }
+                last if length $buf < $size + 5;
+                my $body = substr $buf, 5, $size;
+                if ($n == 0) {
+                    exit 4 if $type != 22 || substr($body, 0, 1) ne "\2";
+                    if (substr($body, 6, 4) eq "\xcf\x21\xad\x74") { print "retry 0 0 0\n"; exit 0 }
+                    my $p = 39 + unpack "C", substr $body, 38, 1;
+                    $cipher = unpack "n", substr $body, $p, 2;
+                    my $e = substr $body, $p + 5;
+                    while (length $e >= 4) {
+                        my ($id, $v) = unpack "n n/a*", $e;
+                        $group = unpack "n", $v if $id == 51;
+                        substr($e, 0, 4 + length $v) = "";
+                    }
+                } elsif ($n == 1 && $type != 20) {
+                    exit 4 if $type != 23;
+                    print "bare 0 0 0\n"; exit 0;
+                }
+                substr($buf, 0, $size + 5) = "";
+                $n++;
+            }
+        }
+        exit 3' "$1" "${2:-0}" 2>/dev/null 3>&- 4>&- 5>&- 8>&- 9>&- || rc=$?
+    return "$rc"
+}
+
+# Keep what this session learned about a site. SITE_* survive menu redraws, not the action.
+site_remember() {
+    local chain
+    chain=$(cert_chain_stats "$2") || return 1
+    SITE_CHAIN[$1]=$chain
+    [[ -z ${3:-} ]] || SITE_REPLY[$1]=$3
+}
+
+site_measure() {
+    local d=$1 family=$2 log=$STAGE/site-check.log
+    if [[ -z ${SITE_CHAIN[$d]:-} ]]; then
+        sni_probe "$d" "$log" 0 "$family" && site_remember "$d" "$log" || return 1
+    fi
+    # "unknown" means measured without a result. Pages must not measure again on every redraw.
+    [[ -n ${SITE_REPLY[$d]:-} ]] || SITE_REPLY[$d]=$(tls_reply_size "$d" "$family") || SITE_REPLY[$d]=unknown
+    return 0
+}
+
+# Names that Xray itself warns about when a REALITY inbound uses them: servers get blocked more often.
+site_flagged() { [[ $1 == *.ru || $1 == *.ir || $1 == *.cn || $1 == *apple* || $1 == *icloud* || $1 == *microsoft* ]]; }
+
+# REALITY needs X25519, alone or as X25519MLKEM768. An unmeasured site gets the benefit of the doubt.
+site_fits_reality() {
+    local layout size cipher group
+    [[ -n $1 ]] || return 0
+    read -r layout size cipher group <<< "${SITE_REPLY[$1]:-unknown}"
+    case $layout in
+        unknown) return 0 ;;
+        retry|bare) return 1 ;;
+        *) [[ $group == 11ec || $group == 1d ]] ;;
+    esac
+}
+
+# Can the ML-DSA-65 signature hide behind this site? 0 yes, 1 no, 2 not measured.
+# A refusal is explained in full (SITE_NOTE), in a phrase (SITE_WHY) and in a word (SITE_BRIEF).
+site_fits_mldsa() {
+    local chain count layout size cipher group need
+    SITE_NOTE='' SITE_WHY='' SITE_BRIEF=''
+    [[ -n $1 ]] || return 2
+    read -r chain count <<< "${SITE_CHAIN[$1]:-}"
+    read -r layout size cipher group <<< "${SITE_REPLY[$1]:-}"
+    if ! site_fits_reality "$1"; then
+        if [[ $layout == bare ]]; then SITE_BRIEF='不兼容' SITE_WHY='握手格式不兼容'
+        else SITE_BRIEF='无 X25519' SITE_WHY='不支持 X25519'; fi
+        SITE_NOTE="$SITE_WHY，REALITY 无法使用"
+        return 1
+    fi
+    [[ $chain =~ ^[0-9]+$ ]] || return 2
+    if (( chain <= MLDSA_MIN_CHAIN )); then
+        SITE_BRIEF='过短' SITE_WHY='证书链过短' SITE_NOTE="证书链只有 $chain 字节（$count 张证书），须超过 $MLDSA_MIN_CHAIN 字节"
+        return 1
+    fi
+    [[ $size =~ ^[1-9][0-9]*$ ]] || return 0
+    need=$MLDSA_SPLIT_REPLY
+    if [[ $layout == joined ]]; then
+        # A SHA-384 suite adds 16 bytes. Signatures inside vary by a few bytes each time.
+        need=$(( MLDSA_JOINED_REPLY + 8 ))
+        [[ $cipher != 1302 ]] || need=$(( need + 16 ))
+    fi
+    (( size < need )) || return 0
+    if (( size < chain )); then
+        SITE_BRIEF='压缩' SITE_WHY='会压缩证书' SITE_NOTE="证书链 $chain 字节，但站点会压缩证书，实际只返回 $size 字节"
+    else
+        need=$(( need - size ))
+        SITE_BRIEF="差 $need" SITE_WHY="还差 $need 字节" SITE_NOTE="证书链 $chain 字节，实际返回的数据还差 $need 字节"
+    fi
+    return 1
+}
 
 now_ms() {
     # Return an eight-digit millisecond wall-clock tick, safe for 32-bit Bash.
@@ -4744,17 +5278,17 @@ now_ms() {
 }
 
 sni_probe_job() {
-    local d=$1 out=$2 i t1 t2 elapsed probe_pid='' rc family=${3:-}
+    local d=$1 out=$2 i t1 t2 elapsed probe_pid='' rc family=${3:-} want_reply=${4:-0}
     trap 'trap "" TERM INT HUP; if [[ -n $probe_pid ]]; then kill "$probe_pid" 2>/dev/null || true; wait "$probe_pid" 2>/dev/null || true; fi; exit 143' TERM INT HUP
     if ! safe_remote_target "$d" 443 1 "$family"; then
-        printf '%s\n' "$PARSE_ERR" > "$out.log"
+        printf '%s\n' "$PARSE_ERR" > "$out.err"
         : > "$out.done"
         return 0
     fi
     for i in 1 2 3; do
         t1=$(now_ms) || continue
         timeout -k 1 5 openssl s_client ${family:+"-$family"} -connect "$d:443" -servername "$d" -tls1_3 -alpn h2 \
-            -verify_hostname "$d" -verify_return_error </dev/null > "$out.log" 2>&1 3>&- 4>&- 5>&- 8>&- 9>&- &
+            -showcerts -verify_hostname "$d" -verify_return_error </dev/null > "$out.log" 2>&1 3>&- 4>&- 5>&- 8>&- 9>&- &
         probe_pid=$!
         rc=0
         wait "$probe_pid" || rc=$?
@@ -4767,89 +5301,133 @@ sni_probe_job() {
             if (( elapsed <= 6000 )); then
                 printf '%s\n' "$elapsed" >> "$out.ms"
             fi
+            [[ -s $out.chain ]] || cert_chain_stats "$out.log" > "$out.chain" || rm -f -- "$out.chain"
         fi
     done
+    if (( want_reply )) && [[ -s $out.ms ]]; then
+        tls_reply_size "$d" "$family" > "$out.reply" || rm -f -- "$out.reply"
+    fi
     : > "$out.done"
 }
 
-sni_auto_select() {
-    local __sa_out=$1 __sa_dir __sa_i __sa_total __sa_done=0 __sa_best='' __sa_bscore=999999999 __sa_score __sa_ms __sa_ok
-    local __sa_running __sa_pid __sa_deadline __sa_budget __sa_next=0 __sa_progress=0
-    local -a __sa_pool=() __sa_pids=() __sa_sorted=()
-    local __sa_family
-    SNI_BEST_MS=0
-    __sa_family=$(sni_probe_family) || return 1
-    tui_cursor on
-    mapfile -t __sa_pool < <(sni_pool)
-    if (( ${#__sa_pool[@]} > 64 )); then
+# One row in the style of the installation steps, rewritten in place.
+scan_progress() {
+    local label=$1 done=$2 total=$3 w dots
+    [[ -t 4 ]] && ui_ansi_tty || return 0
+    str_width "$label" w
+    dots=$(( UI_W - 2 - w - 2 - 2 * ${#total} - 1 ))
+    (( dots <= 34 - w )) || dots=$(( 34 - w ))
+    (( dots >= 3 )) || dots=3
+    printf -v dots '%*s' "$dots" ''
+    printf '\r\e[2K  %s %s%s%s %*d/%d' "$label" "$C_RULE" "${dots// /.}" "$C_RESET" "${#total}" "$done" "$total" >&4
+}
+
+# Handshake with every candidate, twelve at a time. Files N.ms, N.chain, N.reply and N.err
+# in SCAN_DIR belong to SCAN_POOL[N].
+sni_scan() {
+    local want_reply=$1 family=$2 label=$3 i total done=0 running pid next=0 deadline budget
+    local -a pids=()
+    mapfile -t SCAN_POOL < <(sni_pool ${4:+"$4"})
+    if (( ${#SCAN_POOL[@]} > 64 )); then
         ui_note '本次仅测试前 64 个站点。'
-        __sa_pool=("${__sa_pool[@]:0:64}")
+        SCAN_POOL=("${SCAN_POOL[@]:0:64}")
     fi
-    __sa_total=${#__sa_pool[@]}
-    (( __sa_total )) || return 1
-    __sa_budget=$(( ((__sa_total + 11) / 12) * 30 ))
-    (( __sa_budget <= 90 )) || __sa_budget=90
-    __sa_deadline=$(( SECONDS + __sa_budget ))
-    __sa_dir=$STAGE/sni-test
-    rm -rf -- "$__sa_dir" || return 1
-    mkdir -p -- "$__sa_dir" || return 1
-    if [[ -t 4 ]]; then
-        ui_note '正在测速伪装站点…'
-        if ui_ansi_tty; then __sa_progress=1; fi
-    fi
-    while (( SECONDS <= __sa_deadline )); do
-        __sa_running=0
-        for __sa_pid in "${__sa_pids[@]}"; do
-            if kill -0 "$__sa_pid" 2>/dev/null; then __sa_running=$(( __sa_running + 1 )); fi
+    total=${#SCAN_POOL[@]}
+    (( total )) || return 1
+    budget=$(( ((total + 11) / 12) * 30 ))
+    (( budget <= 90 )) || budget=90
+    deadline=$(( SECONDS + budget ))
+    SCAN_DIR=$STAGE/sni-test
+    rm -rf -- "$SCAN_DIR" || return 1
+    mkdir -p -- "$SCAN_DIR" || return 1
+    if ! [[ -t 4 ]] || ! ui_ansi_tty; then ui_note "正在$label…"; fi
+    tui_cursor off
+    while (( SECONDS <= deadline )); do
+        running=0
+        for pid in "${pids[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then running=$(( running + 1 )); fi
         done
         # Limit concurrent TLS handshakes on small VPS machines.
-        while (( __sa_next < __sa_total && __sa_running < 12 )); do
-            __sa_i=$__sa_next
+        while (( next < total && running < 12 )); do
             (
                 trap - ERR INT TERM HUP EXIT TSTP
                 set +e
-                sni_probe_job "${__sa_pool[$__sa_i]}" "$__sa_dir/$__sa_i" "$__sa_family"
+                sni_probe_job "${SCAN_POOL[$next]}" "$SCAN_DIR/$next" "$family" "$want_reply"
             ) 3>&- 4>&- 5>&- 8>&- 9>&- &
-            __sa_pids+=("$!")
-            __sa_next=$(( __sa_next + 1 ))
-            __sa_running=$(( __sa_running + 1 ))
+            pids+=("$!")
+            next=$(( next + 1 ))
+            running=$(( running + 1 ))
         done
-        __sa_done=$(find "$__sa_dir" -maxdepth 1 -name '*.done' 2>/dev/null | wc -l)
-        if (( __sa_progress )); then
-            printf '\r\e[2K%d/%d' "$__sa_done" "$__sa_total" >&4
-        fi
-        (( __sa_done < __sa_total )) || break
-        (( __sa_running )) || break
-        sleep 0.3
+        done=$(find "$SCAN_DIR" -maxdepth 1 -name '*.done' 2>/dev/null | wc -l)
+        scan_progress "$label" "$done" "$total"
+        (( done < total )) || break
+        (( running )) || break
+        sleep 0.2
     done
     # Never wait forever: terminate only still-running workers when probes did not finish.
-    if (( __sa_done < __sa_total )); then
-        for __sa_pid in "${__sa_pids[@]}"; do
-            kill -0 "$__sa_pid" 2>/dev/null && kill "$__sa_pid" 2>/dev/null || true
+    if (( done < total )); then
+        for pid in "${pids[@]}"; do
+            kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null || true
         done
     fi
-    for __sa_pid in "${__sa_pids[@]}"; do wait "$__sa_pid" 2>/dev/null || true; done
-    if (( __sa_progress )); then printf '\r\e[2K' >&4; fi
-    for __sa_i in "${!__sa_pool[@]}"; do
-        [[ -s $__sa_dir/$__sa_i.ms ]] || continue
-        mapfile -t __sa_sorted < <(sort -n "$__sa_dir/$__sa_i.ms")
-        __sa_ok=${#__sa_sorted[@]}
-        (( __sa_ok >= 2 )) || continue
-        if (( __sa_ok >= 3 )); then __sa_ms=${__sa_sorted[1]}; else __sa_ms=$(( (__sa_sorted[0] + __sa_sorted[1]) / 2 )); fi
-        __sa_score=$(( (3 - __sa_ok) * 1000000 + __sa_ms ))
-        if (( __sa_score < __sa_bscore )); then
-            __sa_bscore=$__sa_score
-            __sa_best=${__sa_pool[$__sa_i]}
-            SNI_BEST_MS=$__sa_ms
-        fi
+    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    if [[ -t 4 ]] && ui_ansi_tty; then printf '\r\e[2K' >&4; fi
+    tui_cursor on
+    for i in "${!SCAN_POOL[@]}"; do
+        [[ -s $SCAN_DIR/$i.chain ]] || continue
+        SITE_CHAIN[${SCAN_POOL[$i]}]=$(<"$SCAN_DIR/$i.chain")
+        [[ ! -s $SCAN_DIR/$i.reply ]] || SITE_REPLY[${SCAN_POOL[$i]}]=$(<"$SCAN_DIR/$i.reply")
     done
-    [[ -n $__sa_best ]] || return 1
-    printf -v "$__sa_out" '%s' "$__sa_best"
+    return 0
+}
+
+# Middle handshake time and number of successes out of three for one scanned site.
+scan_result() {
+    local -a __sr_ms=()
+    [[ -s $SCAN_DIR/$1.ms ]] || return 1
+    mapfile -t __sr_ms < <(sort -n "$SCAN_DIR/$1.ms")
+    printf -v "$3" '%d' "${#__sr_ms[@]}"
+    case ${#__sr_ms[@]} in
+        0) return 1 ;;
+        2) printf -v "$2" '%d' $(( (__sr_ms[0] + __sr_ms[1]) / 2 )) ;;
+        *) printf -v "$2" '%d' "${__sr_ms[$(( ${#__sr_ms[@]} / 2 ))]}" ;;
+    esac
+}
+
+# Fastest usable candidate. With ML-DSA-65 on, only sites that can carry the signature count.
+# Sites Xray warns about are taken only when nothing else works.
+sni_auto_select() {
+    local __sa_out=$1 __sa_i __sa_ms __sa_ok __sa_want=0 __sa_family __sa_score __sa_d
+    local -a __sa_order=()
+    SNI_BEST_MS=0
+    __sa_family=$(sni_probe_family) || return 1
+    if mldsa_on; then __sa_want=1; fi
+    sni_scan "$__sa_want" "$__sa_family" '测速伪装站点' || return 1
+    for __sa_i in "${!SCAN_POOL[@]}"; do
+        scan_result "$__sa_i" __sa_ms __sa_ok || continue
+        (( __sa_ok >= 2 )) || continue
+        __sa_score=$(( (3 - __sa_ok) * 1000000 + __sa_ms ))
+        ! site_flagged "${SCAN_POOL[$__sa_i]}" || __sa_score=$(( __sa_score + 4000000 ))
+        __sa_order+=("$__sa_score $__sa_i")
+    done
+    (( ${#__sa_order[@]} )) || return 1
+    mapfile -t __sa_order < <(printf '%s\n' "${__sa_order[@]}" | sort -n)
+    for __sa_i in "${__sa_order[@]}"; do
+        __sa_score=${__sa_i%% *} __sa_d=${SCAN_POOL[${__sa_i#* }]}
+        [[ -n ${SITE_REPLY[$__sa_d]:-} ]] || SITE_REPLY[$__sa_d]=$(tls_reply_size "$__sa_d" "$__sa_family") || SITE_REPLY[$__sa_d]=unknown
+        if (( __sa_want )); then site_fits_mldsa "$__sa_d" || continue
+        else site_fits_reality "$__sa_d" || continue; fi
+        SNI_BEST_MS=$(( __sa_score % 1000000 ))
+        printf -v "$__sa_out" '%s' "$__sa_d"
+        return 0
+    done
+    return 1
 }
 
 
 uri_decode() {
     local data=$1 out='' ch hex i=0
+    if [[ $data != *%* ]]; then valid_text_value "$data" || return 1; printf '%s' "$data"; return 0; fi
     while (( i < ${#data} )); do
         ch=${data:i:1}
         if [[ $ch == % ]]; then
@@ -4886,9 +5464,14 @@ parse_link_query() {
         else
             case $key in
                 serverName) key=sni ;; publicKey) key=pbk ;; shortId) key=sid ;;
-                fingerprint) key=fp ;; spiderX) key=spx ;;
-                security|encryption|flow|type|sni|pbk|sid|fp|spx|headerType) ;;
-                *) PARSE_ERR='链接含暂不支持的 VLESS 参数'; return 1 ;;
+                fingerprint) key=fp ;; spiderX) key=spx ;; mldsa65Verify) key=pqv ;;
+                security|encryption|flow|type|sni|pbk|sid|fp|spx|pqv|headerType) ;;
+                # These matter only to TLS and to other transports, which are refused by name later.
+                alpn|allowInsecure|insecure|ech|pcs|vcn|host|path|mode|extra|serviceName|authority|packetEncoding) continue ;;
+                *)
+                    # Exporters may write parameters they do not use with an empty value.
+                    [[ -n $value ]] || continue
+                    PARSE_ERR="暂不支持链接中的参数 ${key:0:24}"; return 1 ;;
             esac
         fi
         [[ -z ${result[$key]+x} ]] || { PARSE_ERR="参数重复：$key"; return 1; }
@@ -5009,7 +5592,7 @@ parse_ss_link() {
 parse_vless_link() {
     local link=$1 body main frag id rest hostport query
     local -A params=()
-    local security encryption flow net sni pbk sid fp spx header
+    local security encryption flow net sni pbk sid fp spx pqv header
     body=${link#vless://}
     main=${body%%#*}
     frag=''
@@ -5027,7 +5610,7 @@ parse_vless_link() {
     security=${params[security]:-} encryption=${params[encryption]:-}
     flow=${params[flow]:-} net=${params[type]:-}
     sni=${params[sni]:-} pbk=${params[pbk]:-} sid=${params[sid]:-}
-    fp=${params[fp]:-} spx=${params[spx]:-} header=${params[headerType]:-}
+    fp=${params[fp]:-} spx=${params[spx]:-} pqv=${params[pqv]:-} header=${params[headerType]:-}
     [[ -n $net && $net != raw ]] || net=tcp
     [[ $net == tcp ]] || { PARSE_ERR='VLESS 落地只支持 TCP 传输'; return 1; }
     case $security in ''|none|reality) ;; *) PARSE_ERR='VLESS 落地的 security 仅支持 none 或 reality'; return 1 ;; esac
@@ -5035,7 +5618,7 @@ parse_vless_link() {
     [[ -z $spx || ( $spx == /* && ${#spx} -le 256 && $spx != *[[:cntrl:]]* ) ]] || {
         PARSE_ERR='spiderX 必须以 / 开头、长度不超过 256，且不能包含控制字符'; return 1;
     }
-    if [[ $security != reality && -n "$sni$pbk$sid$fp$spx" ]]; then
+    if [[ $security != reality && -n "$sni$pbk$sid$fp$spx$pqv" ]]; then
         PARSE_ERR='非 REALITY 链接带了 REALITY 参数'
         return 1
     fi
@@ -5058,10 +5641,14 @@ parse_vless_link() {
             chrome|firefox|safari|ios|android|edge|360|qq|random|randomized|randomizednoalpn) ;;
             *) PARSE_ERR='REALITY 的指纹不受支持'; return 1 ;;
         esac
-        stream=$(jq -cn --arg sni "$sni" --arg pbk "$pbk" --arg sid "$sid" --arg fp "$fp" --arg spx "${spx:-/}" \
+        [[ -z $pqv ]] || valid_raw_key "$pqv" 1952 || {
+            PARSE_ERR='pqv 须为完整的 ML-DSA-65 公钥（2603 个字符），请重新复制链接'; return 1;
+        }
+        stream=$(jq -cn --arg sni "$sni" --arg pbk "$pbk" --arg sid "$sid" --arg fp "$fp" --arg spx "${spx:-/}" --arg pqv "$pqv" \
             '{method:"raw", security:"reality",
               realitySettings:({serverName:$sni, publicKey:$pbk, fingerprint:$fp, spiderX:$spx}
-                + (if $sid == "" then {} else {shortId:$sid} end))}')
+                + (if $sid == "" then {} else {shortId:$sid} end)
+                + (if $pqv == "" then {} else {mldsa65Verify:$pqv} end))}')
     else
         stream='{"method":"raw"}'
     fi
@@ -5121,6 +5708,7 @@ scheme_label() {
 scheme_has_reality() { [[ $1 == reality-* || $1 == triple ]]; }
 scheme_has_ss() { [[ $1 == ss || $1 == dual || $1 == triple ]]; }
 scheme_has_enc_inbound() { [[ $1 == enc || $1 == dual || $1 == triple || $1 == enc-split ]]; }
+mldsa_on() { scheme_has_reality "$(scheme)" && [[ $(st '.reality.mldsa65 // 0') == 1 ]]; }
 scheme_is_split() { [[ $1 == reality-split || $1 == enc-split ]]; }
 scheme_transport() {
     case $1 in
@@ -5168,7 +5756,7 @@ blocked_domains_json() {
         | if has("block_domains") then .block_domains else [$default | select(length > 0)] end
         | if type == "array" then . else error("block_domains must be an array") end
         | . + (if $batch == "" then []
-               else $batch | gsub("，"; ",") | split(",") | map(gsub("^[ \\t]+|[ \\t]+$"; "")) end)
+               else $batch | gsub("[ \\t]*[,，][ \\t]*"; ",") | gsub("[ \\t]+"; ",") | split(",") end)
         | map(domain) | unique
     ' "$file"
 }
@@ -5302,7 +5890,8 @@ draft_new() {
         core: {xray: "latest", ss: "latest"},
         reality: {port: 0, internal: 0, gate: 0, sni: "", sni_auto: 1, private_key: "", public_key: "", short_id: "",
                   fp: "chrome", guard: "nginx", limit: "orig", limit_custom: {ua: 8192, ur: 1024, da: 32768, dr: 2048},
-                  limit_jitter: $jitter, conn_ip: 256, conn_total: 4096},
+                  limit_jitter: $jitter, conn_ip: 256, conn_total: 4096,
+                  mldsa65: 0, mldsa65_seed: "", mldsa65_verify: ""},
         xhttp: {path: "", xmux: null, enc: 0, split: "v6_up_v4_down"},
         enc: {port: 0, rtt: "1rtt", shape: "random", auth: "x25519", ticket: "600s", pad: "off",
               pad_client: "", pad_server: "", server_key: "", client_key: ""},
@@ -5404,6 +5993,7 @@ finalize_identity() {
                 die 'REALITY 公私钥不匹配，请在「高级设置 → 密钥对」重新导入。'; return 1
             fi
         fi
+        if mldsa_on; then finalize_mldsa_keys "$xray" || return 1; fi
         ids=$(reality_short_ids) || return 1
         if [[ $ids == '[]' ]]; then
             secret=$(rand_hex 8) || return 1
@@ -5477,6 +6067,28 @@ finalize_identity() {
         elif ! valid_ss_password "$secret" "$ss_bytes" "$ss_format"; then
             die 'SS2022 主入口密码无效，请在「SS2022 → 填写密码」输入对应长度的标准 Base64。'; return 1
         fi
+    fi
+    return 0
+}
+
+# Keep the pair when the option is switched off, so that switching it on again does not
+# break the links already handed out.
+finalize_mldsa_keys() {
+    local xray=$1 out seed verify derived
+    seed=$(st .reality.mldsa65_seed) && verify=$(st .reality.mldsa65_verify) || return 1
+    if [[ -z $seed ]]; then
+        [[ -z $verify ]] || { die 'ML-DSA-65 的 Seed 缺失。请从备份恢复，或在「ML-DSA-65」导入密钥对并重新分发链接。'; return 1; }
+        out=$(timeout -k 2 15 "$xray" mldsa65) || { die 'Xray 生成 ML-DSA-65 密钥失败或超时。'; return 1; }
+        seed=$(awk '$1 == "Seed:" {print $2; exit}' <<< "$out")
+        verify=$(awk '$1 == "Verify:" {print $2; exit}' <<< "$out")
+        valid_raw_key "$seed" 32 && valid_raw_key "$verify" 1952 || { die '无法解析 ML-DSA-65 密钥。'; return 1; }
+        store_keypair mldsa "$seed" "$verify"
+        return
+    fi
+    valid_raw_key "$seed" 32 && valid_raw_key "$verify" 1952 || { die 'ML-DSA-65 密钥格式有误，请在「ML-DSA-65」重新导入。'; return 1; }
+    # An OpenSSL without ML-DSA prints nothing. The self-test then checks the pair.
+    if derived=$(keypair_public mldsa65 "$seed") && [[ -n $derived && $derived != "$verify" ]]; then
+        die 'ML-DSA-65 的 Seed 和 Verify 不配对，请在「ML-DSA-65」重新导入。'; return 1
     fi
     return 0
 }
@@ -5626,7 +6238,9 @@ limit_text() {
 }
 
 rtt_label() { if [[ $1 == 1rtt ]]; then printf '1-RTT'; else printf '0-RTT'; fi; }
-auth_label() { if [[ $1 == mlkem768 ]]; then printf 'ML-KEM-768'; else printf 'X25519'; fi; }
+auth_label() {
+    case $1 in mlkem768) printf 'ML-KEM-768' ;; mldsa65) printf 'ML-DSA-65' ;; *) printf 'X25519' ;; esac
+}
 
 pad_label() {
     case $1 in
@@ -5802,7 +6416,7 @@ preview_items() {
     if scheme_has_reality "$s"; then
         printf '%s\n' guard
         if [[ $(st .reality.guard) == nginx ]]; then printf '%s\n' conn; fi
-        printf '%s\n' limit
+        printf '%s\n' limit mldsa
     fi
     printf '%s\n' egress system
 }
@@ -5821,6 +6435,7 @@ item_label() {
         guard) printf '过滤方式' ;;
         conn) printf '连接上限' ;;
         limit) printf '回落限速' ;;
+        mldsa) printf 'ML-DSA-65' ;;
         egress) printf '出口限制' ;;
         system) printf '高级设置' ;;
     esac
@@ -5829,7 +6444,10 @@ item_label() {
 item_help() {
     case $1 in
         port) printf '%s' '修改端口后，请同步更新客户端。' ;;
-        sni) printf '%s' '未通过认证且 SNI 匹配的连接会转给此站。应用后请更新客户端 SNI。' ;;
+        sni)
+            if site_flagged "$(st .reality.sni)"; then
+                printf '%s' 'Xray 提示：含 apple、icloud、microsoft，或以 .cn、.ru、.ir 结尾的站点，更容易让服务器 IP 被封。'
+            else printf '%s' '未通过认证且 SNI 匹配的连接会转给此站。应用后请更新客户端 SNI。'; fi ;;
         addr) printf '%s' '分享链接使用的公网 IP 或域名。' ;;
         name) printf '%s' '客户端节点列表中的名称。' ;;
         landings) printf '%s' '默认从本机直出。每个远端落地有独立的节点链接。' ;;
@@ -5840,6 +6458,7 @@ item_help() {
         guard) printf '%s\n%s' '只允许指定伪装站点的 SNI。' '可用 Nginx 前置或 Xray 内置过滤。' ;;
         conn) printf '%s' 'Nginx 在验证之前限制并发连接，超出的直接断开。' ;;
         limit) printf '%s\n%s' '按连接限制转发到伪装站点的速度。' '关闭限速后仍可回落。' ;;
+        mldsa) printf '%s\n%s' '可选的抗量子证书签名，由客户端核验。' "伪装站点的证书链须超过 $MLDSA_MIN_CHAIN 字节。" ;;
         egress) printf '%s' '设置本机直出的域名名单、大陆域名/IP 和 BT 限制。' ;;
         system) printf '%s' '设置出站 IP、BBR、协议凭据和核心版本。' ;;
     esac
@@ -5868,6 +6487,7 @@ item_value() {
             if [[ $(st .reality.sni_auto) != 1 ]]; then v+=$'\t手动指定'
             elif (( SNI_BEST_MS > 0 )); then v+=$'\t'"自动测速 $SNI_BEST_MS ms"
             else v+=$'\t自动挑选'; fi
+            if site_flagged "${v%%$'\t'*}"; then v+='，Xray 不推荐'; fi
             printf '%s' "$v" ;;
         addr)
             if scheme_is_split "$s"; then
@@ -5885,7 +6505,7 @@ item_value() {
             else
                 printf '本机直出 + %d 个落地' "$n"
                 while IFS=$'\t' read -r v note; do printf '\n\t%s  %s' "${v/landing/落地}" "$note"; done < <(jq -r '.landings[:3][]
-                    | [.tag, "\(.kind) \(if (.host | test(":")) then "[\(.host)]" else .host end):\(.port)"] | @tsv' "$DRAFT")
+                    | [.tag, "\(.kind | ascii_upcase) \(if (.host | test(":")) then "[\(.host)]" else .host end):\(.port)"] | @tsv' "$DRAFT")
                 (( n <= 3 )) || printf '\n\t还有 %d 个' $(( n - 3 ))
             fi ;;
         xhttp)
@@ -5897,9 +6517,26 @@ item_value() {
         encp) printf '%s\t%s' "$(enc_summary)" "$(enc_detail)" ;;
         guard)
             if [[ $(st .reality.guard) == nginx ]]; then printf 'Nginx 前置\t只放行伪装站点的 SNI'
-            else printf 'Xray 内置\t只放行伪装站点的 SNI，无连接上限'; fi ;;
+            else printf 'Xray 内置\t按 SNI 放行，无连接上限'; fi ;;
         conn) printf '每个 IP %s，总计 %s' "$(st .reality.conn_ip)" "$(st .reality.conn_total)" ;;
         limit) printf '%s\n' "$(limit_label)"; limit_text | sed $'s/^/\t/' ;;
+        mldsa)
+            v=$(st .reality.sni)
+            n=0; site_fits_mldsa "$v" || n=$?
+            if [[ $(st '.reality.mldsa65 // 0') == 1 ]]; then
+                printf '开'
+                case $n in
+                    0) printf '\t证书链 %s 字节，符合要求' "${SITE_CHAIN[$v]%% *}" ;;
+                    1) printf '\t当前站点不可用，请更换' ;;
+                esac
+            else
+                printf '关'
+                case $n in
+                    0) printf '\t可选，当前站点符合要求' ;;
+                    1) printf '\t可选，当前站点%s' "$SITE_WHY" ;;
+                    *) printf '\t可选，抗量子证书签名' ;;
+                esac
+            fi ;;
         egress) egress_label ;;
         system) outbound_label "$(st .outbound)" ;;
     esac
@@ -5909,8 +6546,12 @@ same_item() {
     local a=$2 b=$3
     if [[ $1 == sni ]]; then
         # The selected domain and mode are saved. Probe timing lasts for this session.
+        a=${a/，Xray 不推荐/} b=${b/，Xray 不推荐/}
         a=${a/$'\t自动测速 '*/$'\t自动挑选'}
         b=${b/$'\t自动测速 '*/$'\t自动挑选'}
+    elif [[ $1 == mldsa ]]; then
+        # What the note says about the site depends on whether it was measured yet.
+        a=${a%%$'\t'*} b=${b%%$'\t'*}
     fi
     [[ $a == "$b" ]]
 }
@@ -5935,7 +6576,7 @@ first_value() {
 
 pv_snapshot() {
     local src=${1:-$DRAFT} key s
-    local -a keys=(port sni addr name landings xhttp split ssm encp guard conn limit egress system)
+    local -a keys=(port sni addr name landings xhttp split ssm encp guard conn limit mldsa egress system)
     local DRAFT=$STAGE/pv-base.json
     cp -f -- "$src" "$DRAFT" || return 1
     # Compare equivalent state layouts. Keep the installed fingerprint and IPs
@@ -5951,29 +6592,34 @@ pv_snapshot() {
     done
 }
 
+# Return 0 when published links change, 1 when they stay the same, 3 when only their pqv
+# parameter differs, and 2 when this cannot be told.
 links_will_change() {
-    local old=$STAGE/nodes-before.json preview=$STAGE/pv-nodes.ndjson err=$STAGE/pv-nodes.err rc=0 NODES_TMP
+    local old=$STAGE/nodes-before.json preview=$STAGE/pv-nodes.ndjson err=$STAGE/pv-nodes.err how NODES_TMP
     [[ -f $old && ! -L $old ]] || return 2
     render_nodes "$preview" 2>"$err" || return 2
     [[ ! -s $err ]] || return 2
     # Compare the subscriptions actually published and rendered, including legacy fingerprints.
-    jq -ne --slurpfile before "$old" --slurpfile after "$preview" '
+    how=$(jq -nre --slurpfile before "$old" --slurpfile after "$preview" '
         def links:
             select(type == "array" and length > 0 and all(.[];
                 (.label | type == "string") and (.link | type == "string" and length > 0)))
             | map([.label, .link]) | sort;
-        select(($before | length) == 1) | ($before[0] | links) != ($after | links)
-    ' >/dev/null 2>>"$err" || rc=$?
-    case $rc in 0|1) return "$rc" ;; *) return 2 ;; esac
+        def without_pqv: map(.[1] |= (split("&") | map(select(startswith("pqv=") | not)) | join("&"))) | sort;
+        select(($before | length) == 1) | [($before[0] | links), ($after | links)]
+        | if .[0] == .[1] then 1 elif (.[0] | without_pqv) == (.[1] | without_pqv) then 3 else 0 end
+    ' 2>>"$err") || return 2
+    case $how in 0|1|3) return "$how" ;; *) return 2 ;; esac
 }
 
 # Each filter emits one compact JSON value. Tabs and newlines in fields stay escaped.
 read_item_fingerprints() {
     local -n result=$1
     shift
-    local key f filter='' rows i
+    local key f filter='' rows i base=$STAGE/pv-base.json
     local -a keys=("$@") values=()
     result=()
+    [[ -f $base ]] || base=/dev/null
     (( $# )) || return 0
     for key in "$@"; do
         case $key in
@@ -5989,15 +6635,19 @@ read_item_fingerprints() {
             guard) f='[.reality.guard]' ;;
             conn) f='[.reality.conn_ip, .reality.conn_total]' ;;
             limit) f='[.reality.limit, .reality.limit_custom, .reality.limit_jitter]' ;;
+            mldsa) f='[(.reality | (.mldsa65 // 0) == 1, (if .mldsa65 == 1 then .mldsa65_verify // "" else "" end))]' ;;
             egress) f='[.egress.cn // 0, .egress.bt // 0, .egress.block_domains]' ;;
             system) f='[.outbound, .bbr, .firewall, .core, (.reality.fp | if . == null or . == "" then "chrome" else . end),
                         .reality.public_key, (.reality | .short_ids // [.short_id | select(type == "string" and length > 0)]), .enc.client_key,
-                        [.users[] | select((.port // 0) == 0) | [.name, .id]]]' ;;
+                        [.users[] | select((.port // 0) == 0 and .out == "direct") | [.name, .id]],
+                        # Adding or removing a landing shows under its own item. Here only a replaced UUID counts.
+                        [.users[] | select((.port // 0) == 0 and .out != "direct" and .id != "") as $u
+                         | $base[0].users[]? | select(.name == $u.name and .out == $u.out and .id != $u.id) | .name]]' ;;
             *) f='null' ;;
         esac
         filter+="${filter:+,}($f)"
     done
-    rows=$(jq -c "$filter" "$DRAFT") && [[ -n $rows ]] || { die '无法读取配置预览的比较数据。'; return 1; }
+    rows=$(jq -c --slurpfile base "$base" "$filter" "$DRAFT") && [[ -n $rows ]] || { die '无法读取配置预览的比较数据。'; return 1; }
     mapfile -t values <<< "$rows"
     (( ${#values[@]} == ${#keys[@]} )) || { die '配置草稿内容不完整，无法比较变更。'; return 1; }
     for i in "${!keys[@]}"; do result[${keys[i]}]=${values[i]}; done
@@ -6144,8 +6794,20 @@ pc_build() {
     fi
     if (( n == 0 )); then ui_line '参数未变。继续应用会重新生成配置并重启服务。'; fi
     ui_blank
+    if [[ $old_s == "$s" ]] && in_list mldsa "${PV_KEYS[@]}"; then
+        o=$(jq -r '.reality.mldsa65 // 0' "$STAGE/pv-base.json") && v=$(st '.reality.mldsa65 // 0') || return 1
+        case $o:$v in
+            0:1)
+                if (( links_rc == 3 )); then ui_note '开启 ML-DSA-65：旧链接照常可用，换成新链接后才会核验签名。'
+                else ui_note '开启 ML-DSA-65：客户端换成新链接后才会核验签名。'; fi ;;
+            1:0) ui_warn '关闭 ML-DSA-65：带 pqv 参数的旧链接会连不上，请重新导入。' ;;
+            1:1)
+                o=$(jq -r '.reality.mldsa65_verify // ""' "$STAGE/pv-base.json") && v=$(st '.reality.mldsa65_verify // ""') || return 1
+                [[ $o == "$v" ]] || ui_warn '更换 ML-DSA-65 密钥对：带 pqv 参数的旧链接会连不上，请重新导入。' ;;
+        esac
+    fi
     case $links_rc in
-        0) ui_warn '节点链接有变。应用后请到「分享链接」核对。' ;;
+        0|3) ui_warn '节点链接有变。应用后请到「分享链接」核对。' ;;
         1) ui_ok '订阅中的节点链接没有变化。' ;;
         *) ui_warn '无法确认节点链接是否变化，应用后请核对节点列表。' ;;
     esac
@@ -6202,7 +6864,7 @@ preview_loop() {
                         if [[ $MODE == modify ]]; then pv_confirm || continue
                         elif state_ok; then
                             ui_warn '继续将替换当前方案。使用新凭据或端口时，旧客户端需要更新。'
-                            ask_no '确定重新安装' || continue
+                            ask_no '确定重新安装？' || continue
                         fi
                         draft_watch_stop
                         PREVIEW_RESULT=0
@@ -6246,8 +6908,10 @@ input_page() {
     if (( literal )); then
         ACTION_PID='' ui_footer '回车 保存   Esc或/cancel 取消'
     else
-        ui_footer '回车 确认   q/Esc 取消'
+        ui_footer "${INPUT_FOOT:-回车 确认   q/Esc 取消}"
     fi
+    # Set the input row apart from the key list where there is room.
+    (( UI_H < 16 )) || ui_blank
 }
 
 
@@ -6310,6 +6974,7 @@ edit_port() {
     cur=$(st "${keys[$idx]}")
     if [[ $proto == both ]]; then hint='同时监听 TCP 和 UDP。'
     else hint='监听 TCP。'; fi
+    [[ ${keys[$idx]} != .reality.port ]] || hint+=$'\nREALITY 建议用 443，其他端口更容易让 IP 被封。'
     [[ $MODE != modify ]] || hint+=$'\n应用后请更新客户端端口。'
     input_page '端口' "${labels[$idx]}" "$hint" '当前' "$cur" '可以填' '1–65535，输入 r 随机选择'
     ask_port "$cur" "$proto" p || return 1
@@ -6319,17 +6984,20 @@ edit_port() {
 }
 
 edit_sni() {
-    local c d cur auto family old_ms=$SNI_BEST_MS
+    local c d cur auto family old_ms=$SNI_BEST_MS hint drop=0
     cur=$(st .reality.sni)
-    option_page c 0 '伪装站点' $'SNI 匹配但未通过认证的连接会转给此站。\n站点须支持 TLS 1.3 和 HTTP/2，且证书有效。' \
-        '自动挑选|选择握手最快的可用站点' '手动输入|指定站点域名' '候选列表|编辑自动测速的站点'
+    hint=$'SNI 匹配但未通过认证的连接会转给此站。\n站点须支持 TLS 1.3 和 HTTP/2，且证书有效。'
+    if mldsa_on; then hint+=$'\n'"已开启 ML-DSA-65，证书链还须超过 $MLDSA_MIN_CHAIN 字节。"; fi
+    option_page c 0 '伪装站点' "$hint" \
+        '自动挑选|选择握手最快的可用站点' '手动输入|指定站点域名' '检测候选站点|查看证书链长度和握手耗时' '候选列表|编辑自动测速的站点'
     case $c in
         1)
             auto=1
             ui_blank
             if ! sni_auto_select d; then
                 SNI_BEST_MS=$old_ms
-                ui_warn '候选列表里没有可用的站点，请手动输入。'
+                if mldsa_on; then ui_warn '候选列表里没有能用于 ML-DSA-65 的站点。请在「候选列表」添加证书链更长的站点，或先关闭 ML-DSA-65。'
+                else ui_warn '候选列表里没有可用的站点，请手动输入。'; fi
                 ui_pause
                 return 0
             fi ;;
@@ -6345,23 +7013,224 @@ edit_sni() {
                 if ! valid_domain "$d"; then ui_warn '只填域名，例如 www.example.com，不带 https:// 和路径。'; continue; fi
                 if ! safe_remote_target "$d" 443 1 "$family"; then ui_warn "$PARSE_ERR"; continue; fi
                 ui_note "正在检测 $d ..."
-                if sni_probe "$d" "$STAGE/sni-manual.log" 1 "$family"; then break; fi
-                ui_warn "$d 未通过检测。请检查连通性、证书和 TLS 1.3 / HTTP/2 支持。"
+                if ! sni_probe "$d" "$STAGE/sni-manual.log" 1 "$family"; then
+                    ui_warn "$d 未通过检测。请检查连通性、证书和 TLS 1.3 / HTTP/2 支持。"
+                    continue
+                fi
+                site_remember "$d" "$STAGE/sni-manual.log" && site_measure "$d" "$family" || true
+                if ! site_fits_reality "$d"; then
+                    site_fits_mldsa "$d" || ui_warn "$d $SITE_NOTE，请换一个站点。"
+                    continue
+                fi
+                accept_site "$d" drop && break
             done ;;
-        3) edit_sni_pool; return ;;
+        3)
+            pick_site || return 0
+            d=$PICKED_SITE drop=$PICKED_DROP auto=0 ;;
+        4) edit_sni_pool; return ;;
         *) return 0 ;;
     esac
-    if [[ $d != "$cur" ]] && ! confirm_identity_change "把伪装站点改为 $d"; then
-        SNI_BEST_MS=$old_ms
-        return 0
-    fi
-    if [[ $d != "$cur" || $(st '.reality.sni_auto // 0') != "$auto" ]]; then
-        st_filter --arg domain "$d" --argjson auto "$auto" '.reality |= (.sni = $domain | .sni_auto = $auto)' || {
-            SNI_BEST_MS=$old_ms
-            return 1
-        }
+    set_site "$d" "$auto" "$drop" || SNI_BEST_MS=$old_ms
+}
+
+# Write a tested site to the draft, with "1" also switching ML-DSA-65 off. Fails when the
+# change is declined, and leaves both as they were.
+set_site() {
+    local d=$1 auto=$2 drop=${3:-0} cur
+    cur=$(st .reality.sni) || return 1
+    if [[ $d != "$cur" ]]; then confirm_identity_change "把伪装站点改为 $d" || return 1; fi
+    if [[ $d != "$cur" || $(st '.reality.sni_auto // 0') != "$auto" || $drop == 1 ]]; then
+        st_filter --arg domain "$d" --argjson auto "$auto" --argjson drop "$drop" \
+            '.reality |= (.sni = $domain | .sni_auto = $auto | if $drop == 1 then .mldsa65 = 0 else . end)' || return 1
     fi
     if (( ! auto )); then SNI_BEST_MS=0; fi
+    return 0
+}
+
+# With ML-DSA-65 on, a site that cannot carry the signature may only replace the current
+# one together with switching the option off. $2 is set to 1 when that was agreed to.
+accept_site() {
+    local __as_rc=0
+    printf -v "$2" 0
+    mldsa_on || return 0
+    site_fits_mldsa "$1" || __as_rc=$?
+    (( __as_rc == 1 )) || return 0
+    ui_warn "$SITE_NOTE，不能用于 ML-DSA-65。"
+    ask_no '关闭 ML-DSA-65，使用这个站点？' || return 1
+    printf -v "$2" 1
+}
+
+# ---- Result page for all candidates, best first. Rows are domain, value, note and help,
+# separated by tabs.
+SL_ROWS=() SL_TITLE='' SL_SUB='' SL_PICK=0 PICKED_SITE='' PICKED_DROP=0
+
+scan_rows() {
+    local i d ms ok rc chain key value note help
+    local -a rows=()
+    for i in "${!SCAN_POOL[@]}"; do
+        d=${SCAN_POOL[$i]} chain=${SITE_CHAIN[${SCAN_POOL[$i]}]:-} rc=0
+        if ! scan_result "$i" ms ok; then
+            key=9 ms=0 value="${C_RED}不可用$C_RESET" note='未通过'
+            help='连不上，或证书、TLS 1.3、HTTP/2 不符合要求。'
+            [[ ! -s $SCAN_DIR/$i.err ]] || help="$(<"$SCAN_DIR/$i.err")。"
+        else
+            site_fits_mldsa "$d" || rc=$?
+            value="${chain%% *} B" note="$ms ms"
+            if ! site_fits_reality "$d"; then key=8 value="${C_RED}不可用$C_RESET" note=$SITE_BRIEF help="$SITE_NOTE。"
+            elif (( rc == 0 )); then key=1 value="$C_GREEN$value$C_RESET" help="${chain##* } 张证书，可用于 ML-DSA-65。"
+            elif (( rc == 1 )); then key=2 value="$C_YELLOW$value$C_RESET" note="$SITE_BRIEF  $note" help="$SITE_NOTE，只能用于普通 REALITY。"
+            else key=3 value='长度未知' help='没有测出证书长度。'; fi
+            if site_flagged "$d"; then
+                help+='Xray 提示这个站点更容易让 IP 被封。'
+                # Behind the equally usable ones.
+                [[ $key != 1 ]] || key=1x note+='  慎用'
+            fi
+        fi
+        printf -v key '%s %06d %02d' "$key" "$ms" "$i"
+        rows+=("$key"$'\t'"$d"$'\t'"$value"$'\t'"$note"$'\t'"$help")
+    done
+    mapfile -t SL_ROWS < <(printf '%s\n' "${rows[@]}" | LC_ALL=C sort | cut -f2-)
+}
+
+sl_build() {
+    local i d value note help
+    ui_page "$SL_TITLE" "$SL_SUB"
+    ui_hint '证书链长度和握手耗时，合适的在前。'
+    if [[ -n $C_GREEN ]]; then ui_hint '绿色可用于 ML-DSA-65，黄色只能用于普通 REALITY。'
+    else ui_hint '长度后标有「过短」「压缩」等原因的，只能用于普通 REALITY。'; fi
+    ui_blank
+    KEY_W=${#SL_ROWS[@]}; KEY_W=${#KEY_W}
+    for i in "${!SL_ROWS[@]}"; do
+        IFS=$'\t' read -r d value note help <<< "${SL_ROWS[$i]}"
+        tui_item $(( i + 1 )) "$d" "$value" "$note" "$help"
+    done
+    TUI_HELP_H=1
+    if (( SL_PICK )); then
+        TUI_FOOT='上下键 移动   回车 选择   Esc 返回'
+        TUI_FOOT_PLAIN="$(key_range ${#SL_ROWS[@]}) 选择   回车 返回"
+    else TUI_FOOT='上下键 查看说明   Esc 返回'; TUI_FOOT_PLAIN='回车 返回'; fi
+}
+
+# Scan the candidates, ready for sl_build.
+scan_sites() {
+    local family
+    family=$(sni_probe_family) || return 1
+    ui_blank
+    sni_scan 1 "$family" '检测候选站点' "${1:-}" || return 1
+    scan_rows
+}
+
+# List the scanned sites, to read or with "1" to choose from. Returns with the menu's key
+# and position.
+show_sites() {
+    local i w LABEL_W=12 SL_PICK=${3:-0}
+    for i in "${SL_ROWS[@]}"; do
+        str_width "${i%%$'\t'*}" w
+        (( w + 2 <= LABEL_W )) || LABEL_W=$(( w + 2 ))
+    done
+    # One very long name must not push every other row onto two lines.
+    (( LABEL_W <= UI_W - 27 )) || LABEL_W=$(( UI_W - 27 ))
+    (( LABEL_W >= 12 )) || LABEL_W=12
+    SL_TITLE=$1 SL_SUB="${#SL_ROWS[@]} 个"
+    tui_menu sl_build "${2:-0}" ''
+}
+
+# Let one candidate be chosen and leave its name in PICKED_SITE. With "signed", only a site
+# that can carry the ML-DSA-65 signature is accepted. Otherwise PICKED_DROP is 1 when the
+# option has to be switched off for this site.
+pick_site() {
+    local want=${1:-} sel=0 d value
+    PICKED_SITE='' PICKED_DROP=0
+    scan_sites || return 1
+    while :; do
+        show_sites '选择伪装站点' "$sel" 1
+        sel=$TUI_CUR
+        [[ $TUI_KEY == ENTER ]] || return 1
+        IFS=$'\t' read -r d value _ <<< "${SL_ROWS[$TUI_CUR]}"
+        if [[ $value == *不可用* ]]; then TUI_MSG="$d 没有通过检测，请选择其他站点。"
+        elif [[ $want == signed ]] && ! site_fits_mldsa "$d"; then TUI_MSG="$d 不能用于 ML-DSA-65，请选择其他站点。"
+        elif accept_site "$d" PICKED_DROP; then PICKED_SITE=$d; return 0; fi
+    done
+}
+
+ml_build() {
+    local on site chain count layout size cipher group note pair='沿用已有的 Seed 和 Verify' rc=0
+    on=$(st '.reality.mldsa65 // 0') && site=$(st .reality.sni) || return 1
+    [[ -z $(st '.reality.mldsa65_verify // ""') ]] || pair='已有密钥对，可以更换'
+    if (( on == 1 )); then ui_page 'ML-DSA-65 验证' '已开启'; else ui_page 'ML-DSA-65 验证' '未开启'; fi
+    ui_hint $'给 REALITY 证书附加抗量子签名，由客户端核验。默认关闭。\n开启后链接多出约 2600 个字符的 pqv 参数，旧链接照常可用。'
+    ui_blank
+    ui_kv '当前站点' "${site:-未选择}"
+    if [[ -n $site ]]; then
+        read -r chain count <<< "${SITE_CHAIN[$site]:-}"
+        read -r layout size cipher group <<< "${SITE_REPLY[$site]:-}"
+        site_fits_mldsa "$site" || rc=$?
+        if [[ -n $chain ]]; then ui_kv '证书链' "$chain 字节" "$count 张证书"; fi
+        case $rc in
+            0) ui_kv '检测结果' "${C_GREEN}符合要求$C_RESET" "超过 $MLDSA_MIN_CHAIN 字节" ;;
+            1)
+                case $SITE_BRIEF in
+                    过短) note="须超过 $MLDSA_MIN_CHAIN 字节" ;;
+                    压缩) note="站点压缩证书后只返回 $size 字节" ;;
+                    *) note=$SITE_WHY ;;
+                esac
+                ui_kv '检测结果' "${C_YELLOW}不符合要求$C_RESET" "$note" ;;
+            *) ui_kv '检测结果' "${C_YELLOW}没有测出证书长度$C_RESET" '请检查网络后重新打开' ;;
+        esac
+        if [[ $group == 1d ]]; then ui_kv '密钥交换' 'X25519' '站点不支持抗量子的 X25519MLKEM768'; fi
+    fi
+    ui_rule
+    if (( on == 1 )); then tui_item 1 '关闭验证' '' '链接去掉 pqv 参数' '关闭后，带 pqv 参数的旧链接会连不上。'
+    elif (( rc == 0 )) && [[ -n $site ]]; then tui_item 1 '开启验证' '' '应用时会先做一次真实握手' '客户端用链接里的 pqv 参数核验签名，导入新链接后生效。'
+    elif [[ -z $site ]]; then tui_item 1 '开启验证' '' '需要先选择伪装站点' "站点的证书链须超过 $MLDSA_MIN_CHAIN 字节。"
+    else tui_item 1 '开启验证' '' '当前站点不符合要求' '证书链长度由站点决定，脚本无法加长，只能换站点。'; fi
+    tui_item 2 '更换站点' '' '检测候选站点，从中选择' '逐个检测候选站点，标出能用于 ML-DSA-65 的。'
+    tui_item 3 '导入密钥对' '' "$pair" '重装后导入原密钥对，已分发的链接不用更换。'
+    TUI_HELP_H=1
+    TUI_FOOT='上下键 移动   回车 选择   Esc 返回'
+}
+
+edit_mldsa() {
+    local sel=0 family site rc
+    family=$(sni_probe_family) || return 1
+    while :; do
+        site=$(st .reality.sni) || return 1
+        if [[ -n $site && ( -z ${SITE_CHAIN[$site]:-} || -z ${SITE_REPLY[$site]:-} ) ]]; then
+            ui_blank
+            ui_note "正在检测 $site 的证书…"
+            site_measure "$site" "$family" || true
+        fi
+        tui_menu ml_build "$sel" ''
+        sel=$TUI_CUR
+        [[ $TUI_KEY == ENTER ]] || return 0
+        case ${TUI_IKEYS[$TUI_CUR]} in
+            1)
+                if [[ $(st '.reality.mldsa65 // 0') == 1 ]]; then
+                    if [[ $MODE == modify && $(jq -r '.reality.mldsa65 // 0' "$STAGE/pv-base.json" 2>/dev/null) == 1 ]]; then
+                        ask_no '关闭后，带 pqv 参数的旧链接会连不上，需要重新导入。确定关闭？' || continue
+                    fi
+                    st_set .reality.mldsa65 0 || return 1
+                    if [[ $MODE == modify ]]; then TUI_MSG='已关闭，应用修改后生效。'; else TUI_MSG='已关闭。'; fi
+                    continue
+                fi
+                rc=0; site_fits_mldsa "$site" || rc=$?
+                if [[ -n $site ]] && (( rc == 2 )); then
+                    TUI_MSG='没有测出站点的证书长度，暂时不能开启。请检查网络，或更换站点。'; continue
+                fi
+                if (( rc )); then
+                    ui_blank
+                    if [[ -z $site ]]; then ui_warn '还没有选择伪装站点。'
+                    else ui_warn "$SITE_NOTE。"; ui_warn '开启后 REALITY 节点都会连不上。'; fi
+                    ask_yes '从候选站点里找一个符合要求的？' || continue
+                    pick_site signed && set_site "$PICKED_SITE" 0 || continue
+                fi
+                st_set .reality.mldsa65 1 || return 1
+                if [[ $MODE == modify ]]; then TUI_MSG='已开启。应用修改后，请重新导入链接。'
+                else TUI_MSG='已开启，安装完成后的链接会带上 pqv 参数。'; fi ;;
+            2) if pick_site "$( ! mldsa_on || printf signed)"; then set_site "$PICKED_SITE" 0 || true; fi ;;
+            3) edit_keypair mldsa ;;
+        esac
+    done
 }
 
 edit_addr() {
@@ -6449,7 +7318,7 @@ ld_build() {
     for (( i = 0; i < n; i++ )); do
         tag=$(jq -r ".landings[$i].tag" "$DRAFT")
         tui_item "${tag#landing}" "$(landing_label "$tag")" \
-            "$(jq -r ".landings[$i] | \"\(.kind) \(if (.host | contains(\":\")) then \"[\(.host)]\" else .host end):\(.port)\"" "$DRAFT")" \
+            "$(jq -r ".landings[$i] | \"\(.kind | ascii_upcase) \(if (.host | contains(\":\")) then \"[\(.host)]\" else .host end):\(.port)\"" "$DRAFT")" \
             "$(jq -r ".landings[$i].label // \"\"" "$DRAFT")" '回车后确认删除。'
     done
     ui_blank
@@ -6465,9 +7334,9 @@ confirm_landing_add() {
     if input_is_tty; then saved_tty=$(stty -g <&"$INPUT_FD" 2>/dev/null || true); fi
     # Parse has already succeeded. Present details before any draft mutation.
     while :; do
-        ui_page '确认添加落地' '尚未保存'
+        ui_page '核对落地节点' '尚未保存'
         ui_kv '名称' "$PARSED_LABEL"
-        ui_kv '类型' "$PARSED_KIND"
+        ui_kv '类型' "${PARSED_KIND^^}"
         ui_kv '地址' "$(uri_host "$PARSED_HOST")"
         ui_kv '端口' "$PARSED_PORT"
         if [[ $PARSED_KIND == ss ]]; then
@@ -6480,6 +7349,9 @@ confirm_landing_add() {
                 if [[ $encryption == none ]]; then ui_kv '安全类型' 'REALITY'
                 else ui_kv '安全类型' 'REALITY + VLESS-ENC'; fi
                 ui_kv 'SNI' "$(jq -r '.streamSettings.realitySettings.serverName // ""' <<< "$PARSED_OUTBOUND_JSON")"
+                if jq -e '.streamSettings.realitySettings.mldsa65Verify' <<< "$PARSED_OUTBOUND_JSON" >/dev/null; then
+                    ui_kv '附加验证' 'ML-DSA-65'
+                fi
             elif [[ $encryption != none ]]; then
                 ui_kv '安全类型' 'VLESS-ENC'
             else
@@ -6487,10 +7359,11 @@ confirm_landing_add() {
                 ui_note '仅适用于受信专网。使用域名时，须由 Xray 识别为私有域名。'
             fi
         fi
+        ui_blank
         ui_hint '确认后加入草稿，返回预览页应用后生效。'
-        ui_rule
         if (( TUI && UI_W >= 40 && UI_H >= 12 )); then
             ui_footer '回车 确认添加   Esc 取消'
+            tty_paste_marks on
             ui_flush
             [[ -z $saved_tty ]] || tty_echo -echo
             tui_cursor off
@@ -6508,6 +7381,7 @@ confirm_landing_add() {
             esac
             continue
         fi
+        ui_rule
         read_line '按回车确认添加，q/Esc 或 n 取消：' answer '' numeric || return 1
         case $answer in
             ''|y|Y) return 0 ;;
@@ -6526,10 +7400,11 @@ edit_landings() {
         if [[ $key == a ]]; then
             n=$(jq '.landings | length' "$DRAFT")
             if (( n >= 10 )); then TUI_MSG='最多添加 10 个落地。'; continue; fi
-            input_page '添加落地' '' $'粘贴 ss:// 或 vless:// 链接，输入时隐藏。\n下一页核对服务器地址和端口。'
+            INPUT_FOOT='回车 下一步   Ctrl+U 清空   Esc 取消' input_page '添加落地' '' $'粘贴 ss:// 或 vless:// 链接，按回车继续。\n下一页核对服务器地址和端口，确认后才会保存。'
             while :; do
-                read_secret_line '落地链接（回车取消）：' link || break
+                read_line '落地链接：' link '' link || break
                 [[ -n $link ]] || break
+                ui_note '正在核对链接…'
                 if parse_landing_link "$link"; then
                     if confirm_landing_add; then
                         add_landing "$(normalize_link "$link")" || return 1
@@ -6543,7 +7418,7 @@ edit_landings() {
             done
         else
             tag="landing$key"
-            ask_no "删除$(landing_label "$tag")（$(jq -r --arg t "$tag" '.landings[] | select(.tag == $t) | "\(if (.host | contains(":")) then "[\(.host)]" else .host end):\(.port)"' "$DRAFT")）" || continue
+            ask_no "删除$(landing_label "$tag")（$(jq -r --arg t "$tag" '.landings[] | select(.tag == $t) | "\(if (.host | contains(":")) then "[\(.host)]" else .host end):\(.port)"' "$DRAFT")）？" || continue
             st_filter --arg t "$tag" '.landings |= map(select(.tag != $t)) | .users |= map(select(.out != $t))'
             cur=0
         fi
@@ -6886,6 +7761,8 @@ edit_guard() {
     else
         st_sets .reality.guard xray
     fi
+    # The built-in gate may reach the site over another address family.
+    SITE_CHAIN=() SITE_REPLY=()
 }
 
 edit_conn() {
@@ -6905,7 +7782,7 @@ edit_limit() {
     index_of cur "$(st .reality.limit)" orig std custom off
     option_page c "$cur" '回落限速' $'限制未认证连接转发到伪装站点时的速度。\n不影响已认证代理流量，也不会关闭伪装站点连接。' \
         "严格|$(limit_text "$(limit_preset orig)")" "宽松|$(limit_text "$(limit_preset std)")" \
-        '自定义|分别填写 4 个数值；突发带宽自动设为速率的两倍' \
+        '自定义|分别填写 4 个数值，突发带宽自动取速率两倍' \
         '回落不限速|保留向伪装站点的转发'
     [[ -n $c ]] || return 0
     if [[ $c == "$cur" && $c != 3 ]]; then return 0; fi
@@ -6939,7 +7816,7 @@ egress_label() {
 }
 
 eg_build() {
-    local cn bt count
+    local cn bt count LABEL_W=14
     cn=$(st '.egress.cn // 0')
     bt=$(st '.egress.bt // 0')
     count=$(st '.egress.block_domains | length')
@@ -7000,12 +7877,12 @@ block_domains_build() {
     KEY_W=${#visible}
     tui_item a '添加域名' '' '可批量添加'
     for (( i = 0; i < visible; i++ )); do
-        tui_item "$(( i + 1 ))" "${domains_list[start + i]}"
+        tui_item "$(( i + 1 ))" "${domains_list[start + i]}" '' '' '回车后确认删除。'
     done
     if (( page > 0 )); then tui_item p '上一页'; fi
     if (( page + 1 < pages )); then tui_item n '下一页'; fi
     if (( count )); then tui_item x '清空列表' '' '关闭域名屏蔽'; fi
-    TUI_HELP_H=0
+    TUI_HELP_H=1
     TUI_FOOT='上下键 移动   回车 选择   Esc 返回'
     if (( count )); then TUI_FOOT_PLAIN='a 添加   编号 删除   x 清空   0 返回'
     else TUI_FOOT_PLAIN='a 添加   0 返回'; fi
@@ -7034,7 +7911,7 @@ edit_block_domains() {
             p) page=$(( page - 1 )); sel=0; continue ;;
             n) page=$(( page + 1 )); sel=0; continue ;;
             a)
-                input_page '添加屏蔽域名' '' '用中文或英文逗号分隔，例如 example.com,example.org。'
+                input_page '添加屏蔽域名' '' '用逗号、空格或换行分隔，例如 example.com,example.org。'
                 read_line '域名（回车取消）：' batch || continue
                 [[ -n $batch ]] || continue
                 if ! updated=$(blocked_domains_json "$DRAFT" '' "$batch" 2>/dev/null); then
@@ -7130,7 +8007,7 @@ edit_outbound() {
     [[ -n $NET_V6 || -n $(st .net.v6) ]] || valid_ipv6 "$host" || opts[3]='只用 IPv6|未检测到 IPv6，不可选'
     opts+=('屏蔽固定域名|管理本机直出的屏蔽域名')
     index_of cur "$(st .outbound)" "${modes[@]}"
-    option_page c "$cur" '出站 IP' '选择出站 IP 策略，或管理屏蔽域名。' "${opts[@]}"
+    option_page c "$cur" '出站 IP' $'本机直出时使用哪种 IP。\n落地节点按自己的地址连接，不受影响。' "${opts[@]}"
     if [[ $c == 5 ]]; then edit_block_domains; return; fi
     [[ -n $c && $c != "$cur" ]] || return 0
     if [[ ${opts[$((c - 1))]} == *不可选* ]]; then ui_warn '未检测到对应地址，请先在「节点地址」中填写。'; ui_pause; return 0; fi
@@ -7138,6 +8015,7 @@ edit_outbound() {
     local old_core=''
     [[ $(scheme) != ss ]] || old_core=$(ss_core)
     st_sets .outbound "$m"
+    SITE_CHAIN=() SITE_REPLY=()
     if [[ $old_core == ss-rust && $(ss_core) == xray ]]; then
         ui_note 'SS-Rust 不支持这种出站方式，SS2022 将改用 Xray 核心。'
         ui_pause
@@ -7184,7 +8062,7 @@ edit_short_id() {
             index=$(( selected - 1 ))
             current=${values[$index]}
             if [[ $choice == 3 ]]; then
-                ask_no "删除 $current？应用后，使用它的客户端需要更新 shortID" || return 0
+                ask_no "删除 $current？应用后，使用它的客户端需要更新 shortID。" || return 0
                 ids=$(jq -c --argjson i "$index" 'del(.[$i])' <<< "$ids") || return 1
                 set_reality_short_ids "$ids" || return 1
                 TUI_MSG='所选 shortID 已从草稿移除。'
@@ -7253,7 +8131,7 @@ edit_uuid() {
             name=${row%%|*} value=${row#*|}
             ui_page '附加 UUID' "$name"
             ui_line "$value"
-            ask_no '删除此身份？应用修改后，对应节点将失效' || return 0
+            ask_no '删除此身份？应用修改后，对应节点将失效。' || return 0
             st_filter --arg name "$name" --rawfile id <(printf '%s' "$value") 'del(.users[] | select(
                 .out == "direct" and (.name | test("^uuid[0-9]+$")) and .name == $name and .id == $id))' || return 1
             TUI_MSG="$name 已从草稿移除。"
@@ -7278,25 +8156,54 @@ edit_uuid() {
     done
 }
 
+# Accept what "xray x25519", "xray mldsa65" and "xray vlessenc" print, pasted whole or line by
+# line: names, quotes and commas around a key are not part of it. Keys contain no colon.
+split_key_output() {
+    local __sk_all=${!1} __sk_name __sk_want='Authentication:X25519'
+    __sk_all=${__sk_all//[\",[:space:]]/}
+    # "xray vlessenc" prints one pair per algorithm. Keep the pair for the one in use.
+    if [[ $__sk_all == *encryption:*Authentication:*encryption:* ]]; then
+        [[ $(st .enc.auth) != mlkem768 ]] || __sk_want='Authentication:ML-KEM-768'
+        [[ $__sk_all != *"$__sk_want"* ]] || __sk_all=${__sk_all#*"$__sk_want"}
+        __sk_all=${__sk_all%%Authentication:*}
+    fi
+    for __sk_name in 'Password(PublicKey):' 'Password:' 'Publickey:' 'Verify:' 'encryption:'; do
+        [[ $__sk_all == ?*"$__sk_name"?* ]] || continue
+        printf -v "$2" '%s' "${__sk_all#*"$__sk_name"}"
+        __sk_all=${__sk_all%%"$__sk_name"*}
+        break
+    done
+    printf -v "$1" '%s' "${__sk_all##*:}"
+}
+
 edit_keypair() {
     local kind=$1 label hint secret public private_prompt='私钥：' public_prompt='公钥：'
     if [[ $kind == reality ]]; then
         label='REALITY · X25519'
-        hint='分别粘贴私钥和公钥。私钥输入时隐藏。'
+        hint=$'粘贴 xray x25519 的输出，可以一次粘贴，也可以分两次。\n私钥输入时隐藏。'
+    elif [[ $kind == mldsa ]]; then
+        label='REALITY · ML-DSA-65'
+        hint=$'粘贴 xray mldsa65 的输出，可以一次粘贴，也可以分两次。\nVerify 就是链接里的 pqv 参数。Seed 输入时隐藏。'
+        private_prompt='Seed：'; public_prompt='Verify：'
     else
         label='VLESS-ENC'
-        hint=$'原始密钥对先填私钥、再填公钥，自动识别算法。\n也可依次填写 decryption 和 encryption 的值（不含引号），同时恢复握手参数和填充。每端限一个密钥。'
+        hint=$'粘贴 xray vlessenc 的输出，可以一次粘贴，也可以分两次。\n握手参数和填充会一并恢复。每端限一个密钥。\n只有原始密钥时，先填私钥再填公钥，算法自动识别。'
         private_prompt='私钥 / decryption：'; public_prompt='公钥 / encryption：'
     fi
     if [[ $MODE == modify ]]; then hint+=$'\n更换后，请更新使用这组密钥的节点。'; fi
     input_page '导入密钥对' "$label" "$hint"
     while :; do
+        public=''
         read_secret_line "$private_prompt" secret || return 0
         [[ -n $secret ]] || return 0
-        read_line "$public_prompt" public || return 0
+        split_key_output secret public
+        if [[ -z $public ]]; then read_line "$public_prompt" public '' long || return 0; fi
         [[ -n $public ]] || return 0
+        public=${public%%Hash32:*}; public=${public%%Authentication:*}; public=${public#pqv=}
+        split_key_output public public
         if set_custom_keypair "$kind" "$secret" "$public"; then
             TUI_MSG=${CREDENTIAL_NOTE:-密钥对校验通过，已写入草稿。}
+            [[ $kind != mldsa ]] || mldsa_on || TUI_MSG+='开启验证后使用。'
             return 0
         fi
         secret=''
@@ -7375,8 +8282,8 @@ edit_core() {
 listen_any() { if has_ipv6_stack; then printf '::'; else printf '0.0.0.0'; fi; }
 
 base_final_rules_json() {
-    # Xray 2026-10 freedom.finalRules executes at the last outbound dial stage.
-    # Do NOT put these rules in global routing: remote landings must retain autonomy.
+    # These freedom rules execute at the last outbound dial stage.
+    # Do NOT put them in global routing: remote landings must retain autonomy.
     jq -cn --arg delay_key "$1" '[
       {action:"block", ip:["geoip:private"], ($delay_key):"0"},
       {action:"block", network:"tcp", port:"25,465,587,2525", ($delay_key):"0"}
@@ -7413,9 +8320,12 @@ shared_users_json() {
 }
 
 render_xray_config() {
-    local out=$1 s listen mode strategy cn bt sniff fallback_json version base_rules domains delay_key=blockDelay
+    local out=$1 s listen mode strategy cn bt sniff fallback_json version base_rules domains delay_key=blockDelay rules_key=finalRules blocked
     version=$(xray_version_of "$USE_XRAY") || { die '生成配置前无法读取所选 Xray 核心版本。'; return 1; }
+    # Upstream renames these fields and drops the old names later. Write what the core calls them.
     if ver_ge "$version" 26.11.9; then delay_key=delay; fi
+    if ver_ge "$version" 26.12.22; then rules_key=firewall; fi
+    blocked=$(block_outbound_json "$version" blocked) || return 1
     base_rules=$(base_final_rules_json "$delay_key") || return 1
     s=$(scheme)
     listen=$(listen_any)
@@ -7451,7 +8361,8 @@ render_xray_config() {
             --arg gate "127.0.0.1:$(st .reality.gate)" --argjson limits "$fallback_json" '
             {method: $net, security: "reality",
              realitySettings: ({show: false, target: (if $guard == "nginx" then ($sni + ":443") else $gate end),
-                serverNames: [$sni], privateKey: .reality.private_key, shortIds: $sids, minClientVer: "0.0.0"} + $limits)}
+                serverNames: [$sni], privateKey: .reality.private_key, shortIds: $sids, minClientVer: "0.0.0"}
+                + (if (.reality.mldsa65 // 0) == 1 then {mldsa65Seed: .reality.mldsa65_seed} else {} end) + $limits)}
             + (if $net == "xhttp" then {xhttpSettings: {path: $path, mode: "auto"}} else {} end)
             + (if $guard == "nginx" then {sockopt: {acceptProxyProtocol: true}} else {} end)' "$DRAFT")
         if [[ $(st .reality.guard) == nginx ]]; then
@@ -7552,22 +8463,22 @@ render_xray_config() {
     if (( ${#direct_tags[@]} )); then tags_json=$(printf '%s\n' "${direct_tags[@]}" | jq -R . | jq -cs .); fi
     if scheme_has_reality "$s" && [[ $(st .reality.guard) == xray ]]; then
         # Keep decoy/guard traffic isolated from optional CN/BT policies.
-        fallback_out=$(jq -cn --argjson rules "$base_rules" --arg strategy "$strategy" '[
+        fallback_out=$(jq -cn --argjson rules "$base_rules" --arg key "$rules_key" --arg strategy "$strategy" '[
           {tag:"reality-fallback", protocol:"freedom",
-           settings:{finalRules:$rules},
+           settings:{($key):$rules},
            streamSettings:{sockopt:{domainStrategy:$strategy}}}]')
     fi
     # Remote users and the internal gate have been routed before the local direct policy.
     jq -n --slurpfile inb "$inb" --slurpfile routed "$rules" --slurpfile domains <(printf '%s' "$domains") \
         --argjson gate "$gate" --argjson tags "$tags_json" --arg strategy "$strategy" \
         --argjson final "$(egress_final_rules_json "$base_rules" "$delay_key" "$cn" "$mode")" --argjson fallback "$fallback_out" \
-        --slurpfile draft "$DRAFT" '{
+        --arg key "$rules_key" --argjson blocked "$blocked" --slurpfile draft "$DRAFT" '{
         log: {loglevel: "warning", access: "none"},
         inbounds: $inb,
         outbounds: ([{tag: "direct", protocol: "freedom",
-                     settings: {finalRules:$final},
+                     settings: {($key):$final},
                      streamSettings: {sockopt: {domainStrategy: $strategy}}},
-                     {tag: "blocked", protocol: "blackhole"}] + $fallback + [$draft[0].landings[] | .outbound + {tag}]),
+                     $blocked] + $fallback + [$draft[0].landings[] | .outbound + {tag}]),
         routing: {domainStrategy: "AsIs", rules: ($gate + $routed
             + (if ($domains[0] | length) > 0 then [{type:"field", inboundTag:$tags,
                     domain:($domains[0] | map("domain:" + .) | . + map(. + ".")), outboundTag:"blocked"}] else [] end)
@@ -7700,22 +8611,26 @@ test_nginx_config() {
 }
 
 render_nginx() {
-    local out=$1 user group sni
+    local out=$1 user group sni slots nofile=65535
     user=nobody
     group=$(id -gn nobody 2>/dev/null || echo nogroup)
     sni=$(st .reality.sni)
+    # A session takes two connections, the client's and the one to Xray. One worker may get them all.
+    slots=$(( $(st .reality.conn_total) * 2 + 1024 ))
+    (( slots > 8192 )) || slots=8192
+    (( slots < nofile )) || nofile=$(( slots + 1024 ))
     {
         printf '%s\n' "$MANAGED_TAG"
         [[ -z $NGINX_MODULE_LINE ]] || printf '%s\n' "$NGINX_MODULE_LINE"
         cat <<EOF
 user $user $group;
 worker_processes auto;
-worker_rlimit_nofile 65535;
+worker_rlimit_nofile $nofile;
 pid $NGINX_RUN/nginx.pid;
 error_log $NGINX_DIR/error.log warn;
 
 events {
-    worker_connections 8192;
+    worker_connections $slots;
 }
 
 stream {
@@ -7742,6 +8657,7 @@ EOF
         proxy_timeout 24h;
         limit_conn zxray_ip $(st .reality.conn_ip);
         limit_conn zxray_total $(st .reality.conn_total);
+        # Below the level of error_log on purpose: refused connections must not fill the disk.
         limit_conn_log_level notice;
         proxy_protocol on;
         proxy_pass \$zxray_backend;
@@ -7769,6 +8685,7 @@ landing_label() {
 reality_query() {
     printf 'security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&spx=%%2F' \
         "$(url_encode "$(st .reality.sni)")" "$(st .reality.public_key)" "$(reality_short_id)"
+    if mldsa_on; then printf '&pqv=%s' "$(st .reality.mldsa65_verify)"; fi
 }
 
 
@@ -7838,8 +8755,10 @@ render_nodes() {
                 endpoint=$(uri_host "$up"); alternate=''
                 ex=$(jq -cn --arg a "$down" --argjson p "$port" --arg sni "$(st .reality.sni)" --arg fp chrome \
                     --arg pbk "$(st .reality.public_key)" --arg sid "$(reality_short_id)" --arg path "$(st .xhttp.path)" \
+                    --arg pqv "$(if mldsa_on; then st .reality.mldsa65_verify; fi)" \
                     '{downloadSettings:{address:$a, port:$p, network:"xhttp", security:"reality",
-                      realitySettings:{serverName:$sni, fingerprint:$fp, publicKey:$pbk, shortId:$sid, spiderX:"/"},
+                      realitySettings:({serverName:$sni, fingerprint:$fp, publicKey:$pbk, shortId:$sid, spiderX:"/"}
+                        + (if $pqv == "" then {} else {mldsa65Verify:$pqv} end)),
                       xhttpSettings:{path:$path}}}')
                 query="encryption=none&$rq&type=xhttp&path=$(url_encode "$(st .xhttp.path)")&mode=auto&extra=$(url_encode "$ex")" ;;
             *)
@@ -7921,6 +8840,7 @@ render_info() {
             else printf '防护    Xray 内置 SNI 过滤\n'; fi
             limit_text | sed '1s/^/限速    /; 2,$s/^/        /'
             printf '\n'
+            if mldsa_on; then printf '签名    ML-DSA-65，由链接中的 pqv 参数核验\n'; fi
         fi
         if [[ $(scheme_transport "$s") == xhttp ]]; then
             printf 'XHTTP   请使用 Xray 内核客户端，关闭通用 Mux.cool\n'
@@ -8386,30 +9306,40 @@ nginx_stock_config() {
     done
 }
 
-# Debian nginx-common's purge script recursively removes these three directories.
+# Purging Nginx deletes whole directories, whoever filled them. Debian's nginx-common and
+# nginx.org's nginx name different ones, so read them from the packages' own purge scripts.
 nginx_deb_purge_safe() {
-    local conf=$ROOT/etc/nginx data=$ROOT/var/lib/nginx logs=$ROOT/var/log/nginx dir path p entry
+    local conf=$ROOT/etc/nginx data=$ROOT/var/lib/nginx cache=$ROOT/var/cache/nginx logs=$ROOT/var/log/nginx
+    local dir path p entry text script=''
     local -a dirs=() config_packages=()
-    for dir in "$conf" "$data" "$logs"; do
+    for p in "$@"; do
+        case ${p%%:*} in nginx|nginx-*|libnginx-mod-*) config_packages+=("$p") ;; *) continue ;; esac
+        # A module only removes its own link below /etc/nginx.
+        [[ $p != libnginx-mod-* ]] || continue
+        text=$(timeout -k 2 15 dpkg-query --control-list "$p") || return 1
+        grep -Fxq postrm <<< "$text" || continue
+        text=$(timeout -k 2 15 dpkg-query --control-show "$p" postrm) || return 1
+        script+=$text$'\n'
+    done
+    for dir in "$conf" "$data" "$cache" "$logs"; do
+        [[ $script == *"${dir#"$ROOT"}"* ]] || continue
         [[ ! -L $dir ]] || return 1
         [[ -e $dir ]] || continue
         [[ -d $dir ]] || return 1
         dirs+=("$dir")
     done
     check_transaction_mounts "${dirs[@]}" || return 1
-    if [[ -d $conf ]]; then
-        for p in "$@"; do
-            case ${p%%:*} in nginx|nginx-*|libnginx-mod-*) config_packages+=("$p") ;; esac
-        done
-        entry=$(find "$conf" -mindepth 1 -printf x -quit) || return 1
-        if [[ -n $entry ]]; then nginx_stock_config "${config_packages[@]}" || return 1; fi
-    fi
-    for dir in "$data" "$logs"; do
-        [[ -d $dir ]] || continue
+    for dir in "${dirs[@]}"; do
+        if [[ $dir == "$conf" ]]; then
+            entry=$(find "$conf" -mindepth 1 -printf x -quit) || return 1
+            if [[ -n $entry ]]; then nginx_stock_config "${config_packages[@]}" || return 1; fi
+            continue
+        fi
         find "$dir" -mindepth 1 -print0 | while IFS= read -r -d '' path; do
             [[ ! -L $path ]] || exit 1
             case $path in
-                "$data/body"|"$data/fastcgi"|"$data/proxy"|"$data/scgi"|"$data/uwsgi")
+                "$data/body"|"$data/fastcgi"|"$data/proxy"|"$data/scgi"|"$data/uwsgi"|\
+                "$cache/client_temp"|"$cache/fastcgi_temp"|"$cache/proxy_temp"|"$cache/scgi_temp"|"$cache/uwsgi_temp")
                     [[ -d $path ]] || exit 1 ;;
                 "$logs/access.log"|"$logs/error.log")
                     [[ -f $path && ! -s $path ]] || exit 1 ;;
@@ -8648,7 +9578,7 @@ configure_bbr() {
     fi
     local cc q
     timeout -k 2 10 modprobe tcp_bbr >/dev/null 2>&1 || true
-    if ! timeout -k 2 5 sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then return 0; fi
+    grep -qw bbr <<< "$(timeout -k 2 5 sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null)" || return 0
     if [[ -e $SYSCTL_FILE || -L $SYSCTL_FILE ]] && ! is_managed_file "$SYSCTL_FILE"; then return 0; fi
     if ! cc=$(timeout -k 2 5 sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) \
         || ! q=$(timeout -k 2 5 sysctl -n net.core.default_qdisc 2>/dev/null) || [[ -z $cc || -z $q ]]; then
@@ -8961,23 +9891,23 @@ install_files_and_services() {
         st_filter --arg ids "$uid:$gid" '.meta.created_user = 1 | .meta.created_user_ids = $ids' || return 1
     fi
     make_dir "$DATA_DIR" "$SELF_DIR" "$(dirname -- "$QUICK_BIN")"
-    chmod 755 "$DATA_DIR" "$SELF_DIR"
+    # Numeric modes keep a setgid bit that a directory took over from /usr/local. Clear it by name.
+    chown root:root "$DATA_DIR" "$SELF_DIR"
+    chmod u=rwx,go=rx,a-s "$DATA_DIR" "$SELF_DIR"
     if needs_xray; then
         if [[ $USE_XRAY != "$XRAY_BIN" ]]; then install_bin "$USE_XRAY" "$XRAY_BIN"; fi
         install_xray_geodata || return 1
         make_dir "$CONFIG_DIR"
-        atomic_install "$STAGE/config.json" "$CONFIG_FILE" 640
-        chown "root:$SERVICE_USER" "$CONFIG_FILE"
-        chmod 750 "$CONFIG_DIR"
         chown "root:$SERVICE_USER" "$CONFIG_DIR"
+        chmod u=rwx,g=rx,o=,a-s "$CONFIG_DIR"
+        atomic_install "$STAGE/config.json" "$CONFIG_FILE" 640 '' "root:$SERVICE_USER"
         write_service xray "$XRAY_BIN" "run -config $CONFIG_FILE" 'Xray' "$SERVICE_USER" "$low" "XRAY_LOCATION_ASSET=$XRAY_ASSET_DIR"
         check_service_access "$XRAY_BIN" "$CONFIG_FILE" "$XRAY_ASSET_DIR/geoip.dat" "$XRAY_ASSET_DIR/geosite.dat"
     fi
     if needs_ss_rust; then
         [[ $USE_SS == "$SS_BIN" ]] || install_bin "$USE_SS" "$SS_BIN"
-        atomic_install "$STAGE/ssserver.json" "$SS_CONFIG" 640
-        atomic_install "$STAGE/ssserver.acl" "$SS_ACL" 640
-        chown "root:$SERVICE_USER" "$SS_CONFIG" "$SS_ACL"
+        atomic_install "$STAGE/ssserver.json" "$SS_CONFIG" 640 '' "root:$SERVICE_USER"
+        atomic_install "$STAGE/ssserver.acl" "$SS_ACL" 640 '' "root:$SERVICE_USER"
         write_service zxray-ss "$SS_BIN" "-c $SS_CONFIG --acl $SS_ACL" 'Shadowsocks Rust' "$SERVICE_USER" "$low"
         check_service_access "$SS_BIN" "$SS_CONFIG" "$SS_ACL"
     fi
@@ -9337,6 +10267,7 @@ apply_draft() {
     : > "$STEP_LOG"
     finalize_identity "$USE_XRAY"
     validate_network_targets
+    check_reality_handshake "$USE_XRAY" || return 1
     if needs_xray; then
         render_xray_config "$STAGE/config.json"
         validate_xray_config "$STAGE/config.json"
@@ -9388,6 +10319,34 @@ apply_draft() {
     tx_commit
     post_commit_cleanup
     ui_step_done
+}
+
+# Nothing has been changed yet, so a site that does not work can still be dealt with here.
+check_reality_handshake() {
+    local sni next='请更换伪装站点后重试。' effect='开着 ML-DSA-65，REALITY 节点都会连不上。'
+    scheme_has_reality "$(scheme)" || return 0
+    if reality_selftest "$1"; then return 0; fi
+    sni=$(st .reality.sni) || return 1
+    if ! mldsa_on; then
+        ui_warn "用 $sni 做 REALITY 自检没有通过，节点可能连不上。"
+        ui_note '会继续应用。如果客户端连不上，请在「伪装站点」更换站点。'
+        return 0
+    fi
+    if [[ $REALITY_GAP == pair ]]; then
+        next='请在「ML-DSA-65」重新导入密钥对。' effect='用这组密钥生成的链接都会连不上。'
+        ui_warn 'ML-DSA-65 的 Seed 和 Verify 不是同一对，客户端会拒绝这个签名。'
+    elif [[ -n $REALITY_GAP ]]; then
+        ui_warn "$sni 返回的证书太短，还差 $REALITY_GAP 字节，放不下 ML-DSA-65 签名。"
+    else
+        next='请检查网络或更换伪装站点后重试。'
+        ui_warn "用 $sni 做 ML-DSA-65 握手自检没有通过。"
+    fi
+    ui_note "$effect"
+    if (( ASSUME_YES )) || ! ask_no '关闭 ML-DSA-65，继续应用其他设置？'; then
+        if [[ -e $STATE ]]; then die "已停止，现有配置没有变化。$next"; else die "已停止安装。$next"; fi
+        return 1
+    fi
+    st_set .reality.mldsa65 0
 }
 
 ports_preflight() {
@@ -9733,10 +10692,13 @@ prepare_new_draft() {
     s=$(scheme)
     if scheme_has_reality "$s"; then
         local d
-        ui_line '正在测速并选择 REALITY 伪装站点…'
         if sni_auto_select d; then
             st_sets .reality.sni "$d"
             st_set .reality.sni_auto 1
+            if (( ASSUME_YES )); then
+                ui_line "伪装站点 $d（$SNI_BEST_MS ms）"
+                ! site_flagged "$d" || ui_warn 'Xray 提示这个站点更容易让 IP 被封，建议安装后更换。'
+            fi
         else
             note_add '未找到可用伪装站点，请在「伪装站点」中填写。'
         fi
@@ -9986,7 +10948,7 @@ load_node_links() {
 }
 
 print_loaded_node_links() {
-    local note=$1 n=${#NODE_LINKS[@]} i label printed=0
+    local note=$1 n=${#NODE_LINKS[@]} i label printed=0 long=0
     shift
     for (( i = 0; i < n; i++ )); do
         if (( $# )) && ! in_list "${NODE_LABELS[$i]}" "$@"; then continue; fi
@@ -9996,7 +10958,10 @@ print_loaded_node_links() {
         if [[ -t 4 ]]; then ui_text_row "$label" "${NODE_LABELS[$i]}" "$C_BOLD"
         else printf '%s%s%s%s\n' "$label" "$C_BOLD" "${NODE_LABELS[$i]}" "$C_RESET" >&4; fi
         printf '%s\n' "${NODE_LINKS[$i]}" >&4
+        (( ${#NODE_LINKS[$i]} <= 1000 )) || long=1
     done
+    # Links with an ML-DSA-65 key fill many rows. Their beginning may have scrolled away.
+    if (( long )) && [[ -t 4 ]]; then ui_note "链接较长，请完整复制。订阅文件里也有：$SUB_FILE"; fi
     [[ -z $note ]] || ui_note "$note"
     return 0
 }
@@ -10011,7 +10976,7 @@ print_nodes() {
 NODE_LABELS=() NODE_LINKS=()
 
 nd_build() {
-    local i n
+    local i n LABEL_W=13
     ui_page '分享链接' "$node_scheme_label"
     n=${#NODE_LABELS[@]}
     KEY_W=${#n}
@@ -10093,6 +11058,7 @@ show_node_link() {
     local link=$1 label=$2
     ui_page "$label" '完整节点链接'
     printf '%s\n' "$link" >&4
+    if (( ${#link} > 1000 )); then ui_note "共 ${#link} 个字符，请完整复制。订阅文件里也有：$SUB_FILE"; fi
     [[ -z $node_short_id_note ]] || ui_note "$node_short_id_note"
     ui_rule
     ui_pause
@@ -10526,7 +11492,7 @@ update_cores() {
 }
 
 replace_cores() {
-    local result=${1:-核心已更新，连接参数不变。} geo_only=0 deprecated_delay=0 candidate_tag
+    local result=${1:-核心已更新，连接参数不变。} geo_only=0 deprecated=0 candidate_tag
     check_launcher_slot || return 1
     verify_service_user || return 1
     if [[ $USE_XRAY == "$XRAY_BIN" && -z $USE_SS && $USE_XRAY_ASSET != "$XRAY_ASSET_DIR" ]]; then geo_only=1; fi
@@ -10546,8 +11512,8 @@ replace_cores() {
                 fi
                 return 1
             fi
-            if [[ $USE_XRAY != "$XRAY_BIN" ]] && grep -Fq 'finalRules.blockDelay is deprecated' "$STEP_LOG"; then
-                deprecated_delay=1
+            if [[ $USE_XRAY != "$XRAY_BIN" ]] && grep -Eq '((finalRules|firewall)([.]blockDelay)?|"blackhole" outbound) is deprecated' "$STEP_LOG"; then
+                deprecated=1
             fi
         fi
         if [[ -n $USE_SS ]]; then validate_ss_rust "$SS_CONFIG" "$SS_ACL" || return 1; fi
@@ -10574,11 +11540,12 @@ replace_cores() {
     tx_commit
     ui_step_done
     ui_ok "$result"
-    if (( deprecated_delay )); then
-        ui_warn '当前配置仍使用已弃用的 finalRules.blockDelay。'
-        ui_note '脚本生成的配置可在「修改配置」中重新应用。'
-        ui_note '手工配置请在副本上将相应规则中的 blockDelay 改为 delay，保留原值，用当前核心校验后部署。'
+    if (( deprecated )); then
+        ui_warn '当前配置含有新核心即将移除的旧写法，目前仍可使用。'
+        ui_note '请在「修改配置」中重新应用一次，脚本会换成新写法，节点链接不变。'
+        ui_note '手工改过的配置请先备份，再按核心日志的提示调整。'
     fi
+    warn_mldsa_site
 }
 
 
@@ -10599,6 +11566,20 @@ action_restart() {
     health_check
     ui_step_done
     ui_ok '服务已重启，运行正常。'
+    warn_mldsa_site
+}
+
+# A renewed certificate can become too short for the signature at any time. The services
+# keep running then, but every client is refused.
+warn_mldsa_site() {
+    local site family rc=0
+    mldsa_on || return 0
+    site=$(st .reality.sni) && family=$(sni_probe_family) || return 0
+    site_measure "$site" "$family" || return 0
+    site_fits_mldsa "$site" || rc=$?
+    (( rc == 1 )) || return 0
+    ui_warn "伪装站点 $site：$SITE_NOTE。REALITY 节点会连不上。"
+    ui_note '请在「修改配置」中更换伪装站点，或关闭 ML-DSA-65。'
 }
 
 # Read display-only socket state once per screen; ownership checks use listeners() separately.
@@ -10655,6 +11636,17 @@ status_build() {
         fi
         ui_kv "${proto^^} $port" "$v" "$label"
     done <<< "$rows"
+    if mldsa_on; then
+        ui_blank
+        ui_group 'ML-DSA-65'
+        s=$(st .reality.sni) rc=0
+        site_fits_mldsa "$s" || rc=$?
+        case $rc in
+            0) ui_kv '伪装站点' "${C_GREEN}证书链 ${SITE_CHAIN[$s]%% *} 字节$C_RESET" "$s" ;;
+            1) ui_kv '伪装站点' "$C_RED$s 不符合要求$C_RESET" "$SITE_NOTE。REALITY 节点会连不上。" ;;
+            *) ui_kv '伪装站点' "${C_YELLOW}没有测出证书长度$C_RESET" "$s" ;;
+        esac
+    fi
     ui_blank
     tui_item 1 '最近日志' '' '每项服务最多 50 条'
     TUI_FOOT='回车 查看日志   Esc 返回'
@@ -10864,6 +11856,10 @@ action_status() {
     require_state
     release_lock || return 1
     (( STATE_READY )) || return 0
+    if mldsa_on; then
+        ui_note '正在检测伪装站点的证书…'
+        site_measure "$(st .reality.sni)" "$(sni_probe_family)" || true
+    fi
     while :; do
         tui_menu status_build "$sel" ''
         sel=$TUI_CUR
@@ -10916,12 +11912,30 @@ pool_build() {
     KEY_W=${#KEY_W}
     for i in "${!POOL[@]}"; do tui_item $(( i + 1 )) "${POOL[$i]}" '' '' '回车后确认删除此站点。'; done
     ui_blank
-    tui_item a '添加站点' '' '' '输入支持 TLS 1.3 和 HTTP/2 的站点域名。'
+    tui_item t '检测全部' '' '证书链长度和握手耗时' '标出哪些站点能用于 ML-DSA-65，便于整理列表。'
+    tui_item a '添加站点' '' '添加后立即检测' '输入支持 TLS 1.3 和 HTTP/2 的站点域名。'
     if [[ -f $f ]]; then tui_item r '恢复默认' '' '' '删除自定义列表，恢复默认站点。'; fi
     TUI_HELP_H=1
     TUI_FOOT='上下键 移动   回车 选择   Esc 返回'
-    if [[ -f $f ]]; then TUI_FOOT_PLAIN='编号 删除   a 添加   r 恢复默认   回车 返回'
-    else TUI_FOOT_PLAIN='编号 删除   a 添加   回车 返回'; fi
+    if [[ -f $f ]]; then TUI_FOOT_PLAIN='编号 删除   t 检测   a 添加   r 恢复默认   回车 返回'
+    else TUI_FOOT_PLAIN='编号 删除   t 检测   a 添加   回车 返回'; fi
+}
+
+# Tell the person editing the list what the new entry is good for.
+describe_site() {
+    local family chain rc=0
+    family=$(sni_probe_family) || family=''
+    if ! site_measure "$1" "$family"; then
+        TUI_MSG="已添加 $1，但没有通过检测，自动挑选时会跳过。"; return 0
+    fi
+    chain=${SITE_CHAIN[$1]}
+    site_fits_mldsa "$1" || rc=$?
+    case $rc in
+        0) TUI_MSG="已添加 $1。证书链 ${chain%% *} 字节，可用于 ML-DSA-65。" ;;
+        1) TUI_MSG="已添加 $1。$SITE_NOTE，不能用于 ML-DSA-65。" ;;
+        *) TUI_MSG="已添加 $1。" ;;
+    esac
+    if site_flagged "$1"; then TUI_MSG+='Xray 提示这个站点更容易让 IP 被封。'; fi
 }
 
 edit_sni_pool() {
@@ -10940,6 +11954,7 @@ edit_sni_pool() {
         [[ $TUI_KEY == ENTER ]] || return 0
         key=${TUI_IKEYS[$TUI_CUR]}
         case $key in
+            t) if scan_sites "$pool_view"; then show_sites '检测结果'; fi ;;
             a)
                 if (( ${#POOL[@]} >= 64 )); then TUI_MSG='列表已满（64 个站点），请先删除一项。'; continue; fi
                 input_page '添加站点' '' '只填域名，例如 www.example.com。'
@@ -10951,15 +11966,19 @@ edit_sni_pool() {
                     TUI_MSG='该站点已经在列表里了。'
                     continue
                 fi
+                ui_note "正在检测 $d ..."
+                describe_site "$d"
                 if (( ! SNI_POOL_STAGED )); then resume_draft_lock || return 1; fi
-                printf '%s\n' "${POOL[@]}" "$d" | atomic_write "$f" 600 || return 1 ;;
+                printf '%s\n' "${POOL[@]}" "$d" | atomic_write "$f" 600 || return 1
+                # The new entry pushed this item down by one.
+                sel=$(( sel + 1 )) ;;
             r)
-                ask_no '删除自定义列表，恢复默认' || continue
+                ask_no '删除自定义列表，恢复默认？' || continue
                 if (( ! SNI_POOL_STAGED )); then resume_draft_lock || return 1; fi
                 rm -f -- "$f" || return 1 ;;
             *)
                 if (( ${#POOL[@]} == 1 )); then TUI_MSG='列表里至少要留一个站点。'; continue; fi
-                ask_no "从列表里删除 ${POOL[$((key - 1))]}" || continue
+                ask_no "从列表里删除 ${POOL[$((key - 1))]}？" || continue
                 if (( ! SNI_POOL_STAGED )); then resume_draft_lock || return 1; fi
                 rest=("${POOL[@]}")
                 unset "rest[$(( key - 1 ))]"
@@ -11061,7 +12080,7 @@ action_uninstall() {
         if has_manager_script || is_manager_launcher "$QUICK_BIN" || is_manager_launcher "$PUBLIC_XRAY" || is_core_link || (( source_count > 0 )); then
             ui_rule
             pause_draft_lock || return 1
-            if ask_no '删除管理脚本、zxray 命令及已确认的原始脚本'; then
+            if ask_no '删除管理脚本、zxray 命令及已确认的原始脚本？'; then
                 resume_draft_lock || return 1
                 remove_self_files
                 cleanup_source_scripts
@@ -11093,7 +12112,7 @@ action_uninstall() {
     fi
     ui_rule
     pause_draft_lock || return 1
-    ask_no '确定完整卸载' || exit "$RC_QUIET"
+    ask_no '确定完整卸载？' || exit "$RC_QUIET"
     resume_draft_lock || return 1
     if [[ $(jq -r '.meta.created_user // 0' "$STATE" 2>/dev/null) == 1 ]]; then
         own_user=1
@@ -11219,8 +12238,13 @@ action_install_cli() {
     draft_new "$s"
     carry_meta_from_state
     [[ -z $CLI_CORE_TAG ]] || st_sets .core.xray "$CLI_CORE_TAG"
+    # Set before a site is chosen, so that only sites which can carry the signature count.
+    (( ! CLI_MLDSA )) || st_set .reality.mldsa65 1
     prepare_new_draft
-    if scheme_has_reality "$s" && [[ -z $(st .reality.sni) ]]; then die '候选列表里没有可用的伪装站点。'; return 1; fi
+    if scheme_has_reality "$s" && [[ -z $(st .reality.sni) ]]; then
+        if (( CLI_MLDSA )); then die '候选列表里没有能用于 ML-DSA-65 的伪装站点。请编辑候选列表，或去掉 --mldsa65。'; else die '候选列表里没有可用的伪装站点。'; fi
+        return 1
+    fi
     [[ -n $(st .net.host) ]] || { die '检测不到本机公网地址。'; return 1; }
     apply_draft
     show_install_result
@@ -11279,6 +12303,9 @@ home_alerts() {
             esac
         done <<< "$port_rows"
     fi
+    if [[ -n $cur ]] && ver_ge "$cur" 26.12.22 && grep -Eq '"(finalRules|blackhole)"' "$CONFIG_FILE" 2>/dev/null; then
+        a+=('配置含旧写法，请在「修改配置」重新应用')
+    fi
     f=$DATA_DIR/update-check.json
     if [[ -n $cur && -f $f && ! -L $f && $(st .core.xray) == latest ]] \
         && xv=$(jq -er '.xray | strings | select(test("[[:cntrl:]]") | not)' "$f" 2>/dev/null) && (( ${#xv} <= 32 )) && valid_xray_version "${xv#v}" \
@@ -11325,7 +12352,8 @@ human_uptime() {
     d=$(( t / 86400 )) h=$(( t % 86400 / 3600 )) m=$(( t % 3600 / 60 ))
     if (( d > 0 )); then printf '%d 天 %d 小时' "$d" "$h"
     elif (( h > 0 )); then printf '%d 小时 %d 分钟' "$h" "$m"
-    else printf '%d 分钟' "$m"; fi
+    elif (( m > 0 )); then printf '%d 分钟' "$m"
+    else printf '不到 1 分钟'; fi
 }
 
 proc_rss_mb() {
@@ -11646,6 +12674,7 @@ on_main_int() {
 on_main_exit() {
     stop_update_check
     tui_cursor on
+    tty_paste_marks off
     tty_echo "${INPUT_TTY_STATE:-echo}"
 }
 
