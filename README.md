@@ -25,7 +25,7 @@ wget -qO xray-manager.sh https://raw.githubusercontent.com/WhiteMitty/xray-manag
 
 ## 说明
 
-仅供学习与技术交流，请遵守所在地法律法规。
+自用脚本，交互诡异，不喜勿喷
 
 ## 许可证
 
