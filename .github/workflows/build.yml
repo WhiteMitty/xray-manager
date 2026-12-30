@@ -28,4 +28,9 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit -m 'Build xray-manager.sh'
-          git push
+          # Files uploaded while this ran are already on the branch. Put the build on top of them.
+          for i in 1 2 3; do
+            git push && exit 0
+            git pull --rebase
+          done
+          exit 1
