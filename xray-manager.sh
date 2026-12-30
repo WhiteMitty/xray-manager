@@ -22,9 +22,11 @@ Xray Manager v$SCRIPT_VERSION
                        reality-raw  reality-xhttp  reality-split
                        hy2  reality-hy2  ss  enc  dual  triple  enc-split
   --domain 域名        hy2 使用的域名，须已解析到本机且为「仅 DNS」
+                       用于 reality-raw、reality-xhttp、triple 时，
+                       REALITY 改为偷自己，不再借用其他站点
                        配合 --yes 使用。设置环境变量 CF_Token 时
                        改用 Cloudflare API 验证，不占用 80 端口
-  --page 网页          域名上显示的伪装网页，用于 hy2 和 reality-hy2
+  --page 网页          域名上显示的伪装网页，需与 --domain 同用
                        cat、drive、search（默认 cat），或自己的 HTML：
                        /root/index.html、含 index.html 的文件夹、https:// 网址
   --core-version 版本  选择 Xray 版本，可省略 --install
@@ -34,7 +36,7 @@ Xray Manager v$SCRIPT_VERSION
                        只选用证书链够长的伪装站点，方案须包含 REALITY
   --update             更新当前方案使用的组件，保留配置
   --update-cores       同 --update（旧命令）
-  --renew-cert         检查 hy2 的域名证书，快到期时续期（由定时任务运行）
+  --renew-cert         检查域名证书，快到期时续期（由定时任务运行）
   --export             输出迁移文本（含私钥和密码），重装后可重建相同节点
   --import 文件        读取迁移文本并重建节点。加 --yes 时跳过预览
   --nodes              查看分享链接。加 --yes 或重定向输出时列出全部链接
@@ -122,9 +124,16 @@ parse_args() {
             if [ "$ASSUME_YES" = 1 ] && [ -z "$CLI_DOMAIN" ]; then
                 printf '%s\n' '这个方案需要域名，请加上 --domain 你的域名。' >&2; return 1
             fi ;;
+        ''|reality-raw|reality-xhttp|triple)
+            if [ -n "$CLI_DOMAIN$CLI_PAGE" ] && { [ "$ACTION" != install ] || [ "$ASSUME_YES" != 1 ] || [ -z "$CLI_DOMAIN" ]; }; then
+                printf '%s\n' '--domain 和 --page 须与 --install、--yes 同用，且不能缺少 --domain。' >&2; return 1
+            fi
+            if [ -n "$CLI_DOMAIN" ] && [ "$CLI_MLDSA" = 1 ]; then
+                printf '%s\n' '--mldsa65 不能与 --domain 同用：偷自己的证书放不下这个签名。' >&2; return 1
+            fi ;;
         *)
             if [ -n "$CLI_DOMAIN$CLI_PAGE" ]; then
-                printf '%s\n' '--domain 和 --page 须与 --scheme hy2 或 reality-hy2 同用。' >&2; return 1
+                printf '%s\n' '--domain 和 --page 不能用于这个方案。' >&2; return 1
             fi ;;
     esac
     if [ "$CLI_MLDSA" = 1 ]; then
@@ -183,7 +192,7 @@ readonly STATE_SCHEMA=5
 readonly DEFAULT_BLOCK_DOMAIN=ping0.cc
 readonly SERVICE_USER="zxray"
 readonly MANAGED_TAG="# Managed by Xray Manager"
-readonly RC_QUIET=10
+readonly RC_QUIET=10 RC_RELOAD=21
 # REALITY pads its reply to the size of the site's. With the ML-DSA-65 signature its
 # certificate needs 3509 bytes; behind a site that sends less, no client can connect.
 # Xray documents the limit as a certificate chain of more than 3500 bytes.
@@ -448,7 +457,7 @@ domain_check() {
 domain_state_help() {
     case $1 in
         none) printf '%s' '查不到解析记录。请先在 Cloudflare 添加记录，等一两分钟再检查。' ;;
-        proxied) printf '%s' '域名开着 Cloudflare 代理（橙色云朵），UDP 无法通过。请改为「仅 DNS」，云朵变灰后再检查。' ;;
+        proxied) printf '%s' '域名开着 Cloudflare 代理（橙色云朵），流量到不了本机。请改为「仅 DNS」，云朵变灰后再检查。' ;;
         other) printf '%s' '解析指向另一台机器。请核对记录；本机没有 IPv6 时，请删掉 AAAA 记录。' ;;
         unknown) printf '%s' '暂时查不到解析结果，请确认域名已指向本机。' ;;
     esac
@@ -459,7 +468,7 @@ cert_live_dir() { printf '%s/live/%s' "$CERT_DIR" "$1"; }
 cert_verify_mode() { if [[ $(st .hy2.verify) == dns ]]; then printf 'dns'; else printf 'http'; fi; }
 
 # Port 80 stays open for renewals.
-cert_needs_port80() { scheme_has_hy2 "$(scheme)" && [[ $(cert_verify_mode) == http ]]; }
+cert_needs_port80() { cert_on && [[ $(cert_verify_mode) == http ]]; }
 
 # Accept only a certificate that ends at a root this system trusts. A self-signed one never passes.
 cert_check() {
@@ -487,7 +496,7 @@ cert_age() {
 }
 
 cert_needed() {
-    scheme_has_hy2 "$(scheme)" || return 1
+    cert_on || return 1
     ! cert_check "$(st .hy2.domain)" '' 259200
 }
 
@@ -588,7 +597,7 @@ cert_grant_access() {
 
 # Runs before the configuration is written, because the core reads the files when it tests it.
 cert_obtain() {
-    local domain kind rc=0
+    local domain kind proto port rc=0
     domain=$(st .hy2.domain)
     valid_domain "$domain" || { die '还没有填写有效的域名。'; return 1; }
     domain_check "$domain"
@@ -597,8 +606,8 @@ cert_obtain() {
         other) ui_warn "$domain $DOMAIN_NOTE，验证可能失败。" ;;
     esac
     if cert_needs_port80; then
-        while read -r _ rc kind; do
-            [[ $rc != 80 || $kind == 网页 ]] || { die 'HTTP 验证要用 TCP 80，请给入站换一个端口。'; return 1; }
+        while read -r proto port kind; do
+            [[ $proto/$port != tcp/80 || $kind == 网页 ]] || { die 'HTTP 验证要用 TCP 80，请给入站换一个端口。'; return 1; }
         done <<< "$(public_ports)"
         kind=$(fw_kind)
         if [[ -n $kind && $(st '.firewall // "auto"') == auto ]]; then
@@ -615,7 +624,7 @@ cert_obtain() {
 
 cert_timer_sync() {
     local unit=$SYSTEMD_DIR/zxray-cert file
-    if ! scheme_has_hy2 "$(scheme)"; then cert_timer_remove; return; fi
+    if ! cert_on; then cert_timer_remove; return; fi
     for file in "$unit.service" "$unit.timer"; do
         [[ ! -e $file && ! -L $file ]] || is_managed_file "$file" || { ui_warn "$file 不由本工具管理，未设置自动续期。"; return 1; }
     done
@@ -663,7 +672,7 @@ action_renew_cert() {
     local domain days due usable=0
     require_state
     (( STATE_READY )) || return 0
-    if ! scheme_has_hy2 "$(scheme)"; then ui_line '当前方案不使用域名证书。'; return 0; fi
+    if ! cert_on; then ui_line '当前方案不使用域名证书。'; return 0; fi
     domain=$(st .hy2.domain)
     if cert_check "$domain" && read -r days due < <(cert_age "$domain"; echo); then
         usable=1
@@ -682,11 +691,11 @@ action_renew_cert() {
     cert_grant_access "$domain" || return 1
     web_reload_cert || true
     # Xray reads a replaced certificate within an hour. After an unusable one it may have stopped looking.
-    if (( ! usable )); then svc_do restart xray || { die 'Xray 重启失败。'; return 1; }; fi
+    if (( ! usable )) && scheme_has_hy2 "$(scheme)"; then svc_do restart xray || { die 'Xray 重启失败。'; return 1; }; fi
     ui_step_done
     read -r days due < <(cert_age "$domain"; echo) || true
     ui_ok "证书已更新，还剩 ${days:-?} 天。"
-    (( ! usable )) || ui_note 'Xray 会在一小时内自动载入，不中断连接。'
+    (( ! usable )) || ! scheme_has_hy2 "$(scheme)" || ui_note 'Xray 会在一小时内自动载入，不中断连接。'
 }
 
 cert_summary() {
@@ -730,14 +739,15 @@ dm_build() {
 }
 
 ask_domain() {
-    local v cur v4 v6
+    local v cur v4 v6 why='橙色云朵会挡在前面，流量到不了本机。' eg=www
+    if scheme_has_hy2 "$(scheme)"; then why='橙色云朵不转发 UDP，hy2 会连不上。' eg=hy2; fi
     cur=$(st .hy2.domain)
     v4=${NET_V4:-$(st .net.v4)} v6=${NET_V6:-$(st .net.v6)}
     local -a rows=()
     [[ -z $v4 ]] || rows+=('A 记录' "$v4")
     [[ -z $v6 ]] || rows+=('AAAA 记录' "$v6${v4:+（可不加）}")
     [[ -z $cur ]] || rows+=('当前' "$cur")
-    input_page '域名证书' '填写域名' $'先在 Cloudflare 把域名解析到本机：\n1. DNS 里添加下面的记录，名称例如 hy2。\n2. 代理状态选「仅 DNS」，云朵须是灰色。\n橙色云朵不转发 UDP，hy2 会连不上。\n记录生效后，填写完整域名，例如 hy2.example.com。' "${rows[@]}"
+    input_page '域名证书' '填写域名' "先在 Cloudflare 把域名解析到本机："$'\n'"1. DNS 里添加下面的记录，名称例如 $eg。"$'\n2. 代理状态选「仅 DNS」，云朵须是灰色。\n'"$why"$'\n'"记录生效后，填写完整域名，例如 $eg.example.com。" "${rows[@]}"
     while :; do
         read_line '域名：' v "$cur" || return 1
         [[ -n $v ]] || return 1
@@ -748,7 +758,12 @@ ask_domain() {
     ui_line '正在检查解析…'
     domain_check "$v"
     [[ $v != "$cur" ]] || return 0
-    st_sets .hy2.domain "$v" && sync_self_site
+    set_hy2_domain "$v"
+}
+
+# Links that name the old domain as their address move along.
+set_hy2_domain() {
+    st_filter --arg d "$1" '(if (.net.host // "") != "" and .net.host == .hy2.domain then .net.host = $d else . end) | .hy2.domain = $d' && sync_self_site
 }
 
 ask_cf_token() {
@@ -1472,10 +1487,12 @@ preview_items() {
     local s=${1:-$(scheme)}
     printf '%s\n' port
     if [[ $s == reality-hy2 ]]; then printf '%s\n' domain site
-    elif scheme_has_reality "$s"; then printf '%s\n' sni; fi
+    elif scheme_has_reality "$s"; then
+        printf '%s\n' sni
+        if self_site_on; then printf '%s\n' domain site; fi
+    fi
     if [[ $s == hy2 ]]; then printf '%s\n' domain; fi
-    [[ $s == hy2 ]] || printf '%s\n' addr
-    printf '%s\n' name
+    printf '%s\n' addr name
     case $s in dual|triple|enc-split) ;; *) printf '%s\n' landings ;; esac
     if reverse_supported "$s"; then printf '%s\n' reverse; fi
     case $s in
@@ -1485,7 +1502,7 @@ preview_items() {
     if scheme_has_hy2 "$s"; then printf '%s\n' hy2; fi
     if scheme_has_ss "$s"; then printf '%s\n' ssm; fi
     if scheme_has_enc_inbound "$s"; then printf '%s\n' encp; fi
-    if [[ $s == reality-hy2 ]]; then printf '%s\n' conn
+    if self_site_on; then printf '%s\n' conn
     elif scheme_has_reality "$s"; then
         printf '%s\n' guard
         if [[ $(st .reality.guard) == nginx ]]; then printf '%s\n' conn; fi
@@ -1522,7 +1539,8 @@ item_help() {
     case $1 in
         port) printf '%s' '修改端口后，请同步更新客户端。' ;;
         sni)
-            if site_flagged "$(st .reality.sni)"; then
+            if self_site_on; then printf '%s\n%s' '没有通过认证的连接会看到你自己的网站。' '也可以改为借用其他站点。'
+            elif site_flagged "$(st .reality.sni)"; then
                 printf '%s' 'Xray 提示：含 apple、icloud、microsoft，或以 .cn、.ru、.ir 结尾的站点，更容易让服务器 IP 被封。'
             else printf '%s' '未通过认证且 SNI 匹配的连接会转给此站。应用后请更新客户端 SNI。'; fi ;;
         addr) printf '%s' '分享链接使用的公网 IP 或域名。' ;;
@@ -1570,12 +1588,13 @@ item_value() {
             elif (( SNI_BEST_MS > 0 )); then v+=$'\t'"自动测速 $SNI_BEST_MS ms"
             else v+=$'\t自动挑选'; fi
             if site_flagged "${v%%$'\t'*}"; then v+='，Xray 不推荐'; fi
+            if self_site_on; then v="偷自己"$'\t'"用自己的域名和网页"; fi
             printf '%s' "$v" ;;
         addr)
             if scheme_is_split "$s"; then
                 printf 'IPv4 %s\nIPv6 %s' "$(st .net.v4 | grep . || printf '未填写')" "$(st .net.v6 | grep . || printf '未填写')"
             else
-                v=$(st .net.host)
+                v=$(node_host)
                 if [[ -z $v ]]; then printf '%s' "未填写"$'\t''安装前需要先填好'; return 0; fi
                 if [[ $v == "$(st .net.v4)" ]] && v6_links_on; then v+=$'\t另附 IPv6 链接'; fi
                 printf '%s' "$v"
@@ -1718,8 +1737,8 @@ read_item_fingerprints() {
     (( $# )) || return 0
     for key in "$@"; do
         case $key in
-            port) f='[.reality.port, .hy2.port, .ss.port, .enc.port, [.users[] | .port // 0 | select(. > 0)]]' ;;
-            sni) f='[.reality.sni, (.reality.sni_auto // 0)]' ;;
+            port) f='[.reality.port, (if .scheme | endswith("hy2") then .hy2.port else null end), .ss.port, .enc.port, [.users[] | .port // 0 | select(. > 0)]]' ;;
+            sni) f='[.reality.sni, (.reality.sni_auto // 0), (.reality.self // 0)]' ;;
             addr) f='[.net.host, .net.v4, .net.v6, (.net.v6_link // 1)]' ;;
             name) f='[.name]' ;;
             landings) f='[.landings, [.users[] | select(.out | startswith("landing")) | {name, out}]]' ;;
@@ -1727,7 +1746,7 @@ read_item_fingerprints() {
             xhttp) f='[.xhttp, (if .xhttp.enc == 1 then (.enc | del(.port, .server_key)) else null end)]' ;;
             split) f='[.xhttp]' ;;
             domain) f='[.hy2.domain, .hy2.verify, .hy2.cf_token]' ;;
-            site) f='[.site]' ;;
+            site) f='[.site.page // "cat", .site.source // "", .site.stamp // ""]' ;;
             hy2) f='[.hy2 | del(.port, .domain, .verify, .cf_token)?]' ;;
             ssm) f='[.ss.method, .ss.password, [.users[] | select((.port // 0) > 0) | .id]]' ;;
             encp) f='[.enc | del(.port, .server_key)]' ;;
@@ -1819,7 +1838,7 @@ pv_build() {
 preview_ready() {
     local s
     s=$(scheme)
-    if [[ $s != reality-hy2 ]] && scheme_has_reality "$s" && [[ -z $(st .reality.sni) ]]; then
+    if scheme_has_reality "$s" && ! self_site_on && [[ -z $(st .reality.sni) ]]; then
         ui_warn '还没有选择伪装站点。'
         ui_pause
         edit_sni
@@ -1831,7 +1850,7 @@ preview_ready() {
         edit_addr
         return 1
     fi
-    if scheme_has_hy2 "$s"; then
+    if cert_on; then
         if [[ -z $(st .hy2.domain) ]]; then
             ui_warn '还没有填写域名。'
             ui_pause
@@ -2013,6 +2032,7 @@ ask_port() {
         if ! valid_port "$__ap_p"; then ui_warn '端口需在 1-65535 之间。'; continue; fi
         __ap_p=$(( 10#$__ap_p ))
         [[ $__ap_p != "$__ap_cur" ]] || { printf -v "$3" '%s' "$__ap_cur"; return 0; }
+        if [[ $__ap_p == 80 && $__ap_proto != udp ]] && cert_needs_port80; then ui_warn 'TCP 80 要留给证书验证。'; continue; fi
         # Only Hysteria 2 listens on UDP alone. It may share a number with a TCP inbound.
         __ap_rc=1; [[ $__ap_proto == udp ]] || { __ap_rc=0; port_in_draft "$__ap_p" || __ap_rc=$?; }
         case $__ap_rc in
@@ -2098,12 +2118,13 @@ edit_addr() {
         fi
         return 0
     fi
-    host=$(st .net.host)
+    host=$(node_host)
     v4=$NET_V4; v6=$NET_V6
     if [[ -z $v4 ]]; then v4=$(st .net.v4) || return 1; fi
     if [[ -z $v6 ]]; then v6=$(st .net.v6) || return 1; fi
     if valid_ipv4 "$v4" && ! unusable_endpoint_ip "$v4"; then opts+=("IPv4|$v4"); vals+=("$v4"); fi
     if valid_ipv6 "$v6" && ! unusable_endpoint_ip "$v6"; then opts+=("IPv6|$v6"); vals+=("$v6"); fi
+    if cert_on && v=$(st .hy2.domain) && [[ -n $v ]]; then opts+=("域名|$v"); vals+=("$v"); fi
     for i in "${!vals[@]}"; do [[ ${vals[$i]} != "$host" ]] || cur=$(( i + 1 )); done
     if (( cur == 0 )) && [[ -n $host ]]; then opts+=("自定义|$host"); vals+=("$host"); cur=${#vals[@]}; fi
     opts+=('输入新地址|域名或 IP')
@@ -3339,9 +3360,10 @@ firewall_hints() {
 
 # Hysteria 2 on the Xray core.
 
+# The domain and its certificate are kept here too when only REALITY uses them.
 hy2_defaults() {
-    st_filter '.hy2 = {port: 443, domain: "", verify: "http", cf_token: "", obfs: 0, obfs_password: "",
-        masq: "404", masq_url: "", cc: "auto"} | .site = {page: "cat", source: "", stamp: ""}' && sync_self_site
+    st_filter '.hy2 = ({port: 443, domain: "", verify: "http", cf_token: "", obfs: 0, obfs_password: "",
+        masq: "404", masq_url: "", cc: "auto"} + (.hy2 // {})) | .site = ({page: "cat", source: "", stamp: ""} + (.site // {}))' && sync_self_site
 }
 
 hy2_obfs_on() { [[ $(st .hy2.obfs) == 1 ]]; }
@@ -3733,14 +3755,14 @@ install_files_and_services() {
         atomic_install "$STAGE/config.json" "$CONFIG_FILE" 640 '' "root:$SERVICE_USER"
         local pre='' after=''
         web_publish_current || return 1
-        if scheme_has_hy2 "$(scheme)"; then
+        if cert_on; then
             local live
             live=$(cert_live_dir "$(st .hy2.domain)")
             cert_grant_access "$(st .hy2.domain)" || return 1
             check_service_access "$XRAY_BIN" "$live/fullchain.pem" "$live/key.pem" || return 1
-            pre=$HY2_BUFFER_CMD
+            if scheme_has_hy2 "$(scheme)"; then pre=$HY2_BUFFER_CMD; fi
             if self_site_on; then
-                pre+=$'\nExecStartPre='${WEB_WAIT_CMD/__SOCK__/$NGINX_RUN/site.sock}
+                pre+=${pre:+$'\nExecStartPre='}${WEB_WAIT_CMD/__SOCK__/$NGINX_RUN/site.sock}
                 after=zxray-nginx.service
             fi
         fi
@@ -4225,10 +4247,11 @@ mt_build() {
     if prev_state_ok && rollback_time=$(date -r "$DATA_DIR/state.prev.json" '+%m-%d %H:%M' 2>/dev/null); then
         tui_item 6 '回滚配置' '' "恢复 $rollback_time 保存的配置"
     fi
-    if [[ $(jq -r .scheme "$STATE" 2>/dev/null) == *hy2 ]]; then
+    if jq -e '(.scheme | endswith("hy2")) or .reality.self == 1' "$STATE" >/dev/null 2>&1; then
         tui_item 7 '域名证书' '' '查看有效期，必要时重新申请'
         tui_item 8 '更新网页' '' '重新获取伪装网页，不重启服务'
     fi
+    tui_item 9 '更新脚本' '' '从 GitHub 获取最新版，不影响节点'
     TUI_FOOT='上下键 移动   回车 选择   Esc 返回'
 }
 
@@ -4250,6 +4273,7 @@ action_maintain() {
             6) run_sub action_rollback ;;
             7) run_sub action_renew_cert ;;
             8) run_sub action_web_update ;;
+            9) run_sub action_self_update; (( SUB_RC != RC_RELOAD )) || exit "$RC_RELOAD" ;;
         esac
     done
 }
@@ -4292,15 +4316,17 @@ action_install_cli() {
     [[ -z $CLI_CORE_TAG ]] || st_sets .core.xray "$CLI_CORE_TAG"
     # Set before a site is chosen, so that only sites which can carry the signature count.
     (( ! CLI_MLDSA )) || st_set .reality.mldsa65 1
-    if scheme_has_hy2 "$s"; then
+    if [[ -n $CLI_DOMAIN ]] || scheme_has_hy2 "$s"; then
+        hy2_defaults || return 1
         valid_domain "$CLI_DOMAIN" || { die "域名格式不正确：$CLI_DOMAIN"; return 1; }
-        st_sets .hy2.domain "${CLI_DOMAIN,,}"
+        set_hy2_domain "${CLI_DOMAIN,,}" || return 1
         case $CLI_PAGE in
             '') ;;
-            /*|https://*) st_filter --arg s "$CLI_PAGE" '.site = {page: "own", source: $s, stamp: ""}' ;;
+            /*|https://*) st_filter --arg s "$CLI_PAGE" '.site += {page: "own", source: $s, stamp: ""}' ;;
             *) st_sets .site.page "$CLI_PAGE" ;;
         esac
         if [[ -n $CLI_PAGE && $s == hy2 ]]; then st_sets .hy2.masq site; fi
+        if self_site_allowed "$s"; then st_set .reality.self 1; fi
         sync_self_site
         if [[ -n ${CF_Token:-} ]]; then st_sets .hy2.verify dns; st_sets .hy2.cf_token "$CF_Token"; fi
     fi
@@ -4733,6 +4759,7 @@ readonly MG_SPEC='基本|方案|.scheme|scheme|all
 基本|SS-Rust 版本|.core.ss|version|ss
 REALITY|端口|.reality.port|port|reality
 REALITY|SNI|.reality.sni|domain|reality
+REALITY|偷自己|.reality.self|bool|self
 REALITY|私钥|.reality.private_key|key:32|reality
 REALITY|公钥|.reality.public_key|key:32|reality
 REALITY|shortId|.reality.short_ids|list|reality
@@ -4771,6 +4798,9 @@ Hysteria 2|混淆密码|.hy2.obfs_password|secret|obfs
 Hysteria 2|拥塞控制|.hy2.cc|enum:auto=自动;bbr=固定 BBR;bbr-fast=BBR 激进|hy2
 Hysteria 2|伪装响应|.hy2.masq|enum:404=返回 404;site=伪装网页;proxy=转发网站|hy2only
 Hysteria 2|转发网址|.hy2.masq_url|secret|masqurl
+域名证书|域名|.hy2.domain|domain|self
+域名证书|证书验证|.hy2.verify|enum:http=HTTP;dns=Cloudflare API|self
+域名证书|CF Token|.hy2.cf_token|secret|selfdns
 伪装网页|网页|.site.page|enum:cat=猫咪网站;drive=网盘入口;search=搜索导航;own=自己的网页|web
 伪装网页|来源|.site.source|text|own
 出口限制|屏蔽域名|.egress.block_domains|list|all
@@ -4811,15 +4841,17 @@ mg_wanted() {
     s=$(scheme)
     case $1 in
         all) return 0 ;;
-        host) [[ $s != hy2 ]] && ! scheme_is_split "$s" ;;
+        host) ! scheme_is_split "$s" && [[ -n $(st .net.host) ]] ;;
         v4) [[ -n $(st .net.v4) ]] ;;
         v6) [[ -n $(st .net.v6) ]] ;;
-        v6link) [[ $s != hy2 ]] && ! scheme_is_split "$s" && can_attach_v6_link ;;
+        v6link) ! scheme_is_split "$s" && can_attach_v6_link ;;
         xray) needs_xray ;;
         ss) scheme_has_ss "$s" ;;
         reality) scheme_has_reality "$s" ;;
         borrow) scheme_has_reality "$s" && ! self_site_on ;;
         nginx) needs_nginx ;;
+        self) self_site_on && ! scheme_has_hy2 "$s" ;;
+        selfdns) self_site_on && ! scheme_has_hy2 "$s" && [[ -n $(st .hy2.cf_token) ]] ;;
         custom) scheme_has_reality "$s" && [[ $(st .reality.limit) == custom ]] ;;
         mldsa) scheme_has_reality "$s" && ! self_site_on && [[ -n $(st .reality.mldsa65_seed) ]] ;;
         xhttp) [[ $(scheme_transport "$s") == xhttp ]] ;;
@@ -5072,8 +5104,8 @@ mg_set_net() {
     elif [[ -n $o6 && $(ip_key "$h") == "$(ip_key "$o6")" ]]; then host=${v6:-$v4}; fi
     st_filter --arg h "$host" --arg a "$v4" --arg b "$v6" '.net += {host:$h, v4:$a, v6:$b, manual:0}' || return 1
     (( MG_MOVED )) || return 0
-    if [[ $(scheme) == hy2 ]]; then return 0
-    elif scheme_is_split "$(scheme)"; then note_add "本机 IP 与导出时不同：IPv4 ${v4:-无}，IPv6 ${v6:-无}。其余参数不变。"
+    if scheme_is_split "$(scheme)"; then note_add "本机 IP 与导出时不同：IPv4 ${v4:-无}，IPv6 ${v6:-无}。其余参数不变。"
+    elif [[ $host == "$(st .hy2.domain)" ]]; then return 0
     elif [[ $host == "$h" ]]; then note_add "本机 IP 与导出时不同，节点地址仍是 $h，请确认它指向本机。"
     else note_add "本机 IP 与导出时不同，节点地址改为 $host，其余参数不变。"; fi
 }
@@ -5169,6 +5201,7 @@ mg_build_draft() {
     if scheme_has_ss "$s"; then
         value=$(ss_key_bytes "$(st .ss.method)") && valid_ss_password "$(st .ss.password)" "$value" saved || { MG_ERR='[SS2022] 密码长度或格式不对'; return 1; }
     fi
+    if cert_on; then hy2_defaults || return 1; fi
     mg_set_users || return 1
     mg_set_homes || return 1
     mg_set_net || return 1
@@ -5184,7 +5217,7 @@ mg_selfcheck() {
     local text=$1 a b DRAFT=$STAGE/mg-check.json NET_V4='' NET_V6='' PORT_NOTE='' MODE=new
     local -a PREVIEW_NOTES=()
     mg_parse "$text" && mg_build_draft && render_nodes "$STAGE/mg-nodes.ndjson" || return 1
-    a=$(jq -r '.link' "$STAGE/mg-nodes.ndjson" | LC_ALL=C sort) && b=$(jq -r '.[].link' "$NODES_JSON" | LC_ALL=C sort) || return 1
+    a=$(jq -r '.link' "$STAGE/mg-nodes.ndjson" | LC_ALL=C sort) && b=$(jq -r '.link' "$STAGE/mg-source.json" | LC_ALL=C sort) || return 1
     [[ -n $a && $a == "$b" ]]
 }
 
@@ -5193,7 +5226,8 @@ mg_selfcheck() {
 mg_prepare_export() {
     require_state
     (( STATE_READY )) || return 1
-    node_list_json > "$STAGE/mg-source.json" || { die '节点清单缺失或损坏，请先在「修改配置」中重新应用。'; return 1; }
+    # Taken from the settings: a link list written by an older version may look different.
+    render_nodes "$STAGE/mg-source.json" || { die '无法读取节点设置，请先在「修改配置」中重新应用。'; return 1; }
     mg_write "$STAGE/migrate.txt" "$STAGE/mg-source.json" || return 1
     MG_CHECKED=0
     if mg_selfcheck "$STAGE/migrate.txt"; then MG_CHECKED=1; fi
@@ -5258,7 +5292,7 @@ mg_read_terminal() {
         if (( ! n )) && [[ $line == [qQ] || $line == $'\e'* ]]; then n=-1; break; fi
         printf '%s\n' "$line" >> "$out"
         [[ -z ${line//[[:space:]]/} ]] || n=$(( n + 1 ))
-        [[ $line != *校验码* || $line == '#'* ]] || done=1
+        mg_trim part "$line"; [[ $part != 校验码* ]] || done=1
         line='' idle=0
         if (( n % 10 == 0 || done )); then printf '\r\e[2K  已收到 %d 行' "$n" >&4; fi
         (( n < 5000 )) || break
@@ -5289,7 +5323,7 @@ mg_edit_import() {
     MODE=new
     [[ -z $CLI_CORE_TAG ]] || MG_VAL['基本/Xray 版本']=$CLI_CORE_TAG
     if ! mg_build_draft; then die "无法导入：${MG_ERR:-配置内容无效}。"; return 1; fi
-    if scheme_has_hy2 "$(scheme)"; then
+    if cert_on; then
         domain=$(st .hy2.domain)
         domain_check "$domain"
         case $DOMAIN_STATE in ok) ;; unknown) note_add "请确认 $domain 已解析到本机。" ;; *) note_add "$domain：$DOMAIN_NOTE。请先在 Cloudflare 改好记录。" ;; esac
@@ -5333,7 +5367,7 @@ mg_report() {
     now=$(mg_fingerprint "$NODES_JSON") || return 0
     if [[ $now != "$want" ]]; then ui_note '节点链接与导出时有差别，请以上面的新链接为准。'
     elif (( ! MG_MOVED )); then ui_ok '节点链接与导出时完全相同，客户端不用改。'
-    elif [[ $(scheme) == hy2 ]]; then ui_ok '节点链接与导出时完全相同，域名解析生效后即可使用。'
+    elif ! ip_key "$(node_host)" >/dev/null; then ui_ok '节点链接与导出时完全相同，域名解析生效后即可使用。'
     else ui_ok '节点参数与导出时相同，只有服务器 IP 变了。客户端改地址或重新导入即可。'; fi
 }
 
@@ -6351,6 +6385,15 @@ split_hosts() {
     else printf '%s %s' "$(st .net.v4)" "$(st .net.v6)"; fi
 }
 
+# The certificate is checked against the SNI, so an address works for Hysteria 2 as well.
+# The domain stands in only where no address was ever found.
+node_host() {
+    local h
+    h=$(st .net.host) || return 1
+    if [[ -z $h && $(scheme) == hy2 ]]; then h=$(st .hy2.domain); fi
+    printf '%s' "$h"
+}
+
 node_label() {
     local l identity=${3:-direct}
     l="$4-$1"
@@ -6376,7 +6419,7 @@ render_nodes() {
     s=$(scheme)
     NODES_TMP=$out
     : > "$NODES_TMP"
-    host=$(st .net.host)
+    host=$(node_host)
     hu=$(uri_host "$host")
     local id outtag port name label link user_port rows node_prefix v6=''
     node_prefix=$(node_name) || return 1
@@ -6423,15 +6466,14 @@ render_nodes() {
     fi
 
     if scheme_has_hy2 "$s"; then
-        # The domain is both the address and the name in the certificate.
-        local query domain
-        domain=$(st .hy2.domain)
+        local query
         port=$(st .hy2.port)
         query=$(hy2_link_query)
         while IFS=$'\t' read -r user_port name outtag id; do
             [[ $user_port == 0 ]] || continue
             label=$(node_label HY2 "$outtag" "$name" "$node_prefix")
-            node_add "$label" "hysteria2://$id@$domain:$port/?$query#$(url_encode "$label")" || return 1
+            link="hysteria2://$id@$hu:$port/?$query#$(url_encode "$label")"
+            node_add_with_v6 "$label" "$link" "$host" "$port" "$v6" || return 1
         done <<< "$rows"
     fi
 
@@ -6609,6 +6651,7 @@ nd_build() {
     ui_kv '订阅 Base64' "$SUB_B64"
     ui_note '重装前可在主页「迁移」导出全部参数，之后能恢复相同节点。'
     [[ -z $node_short_id_note ]] || ui_note "$node_short_id_note"
+    if [[ ${NODE_LINKS[*]} == *security=reality* ]]; then ui_note 'REALITY 连不上时请先更新客户端，核心太旧会被拒绝。'; fi
     TUI_FOOT='上下键 移动   回车 查看   c 复制   Esc 返回'
     TUI_FOOT_PLAIN="$(key_range "$n") 显示链接   回车 返回"
 }
@@ -9617,12 +9660,15 @@ sni_auto_select() {
 }
 
 edit_sni() {
-    local c d cur auto family old_ms=$SNI_BEST_MS hint drop=0
+    local c d cur auto family old_ms=$SNI_BEST_MS hint drop=0 now=0
+    local -a own=()
     cur=$(st .reality.sni)
+    if self_site_allowed "$(scheme)"; then own=('偷自己|用自己的域名和网页，自动申请证书'); fi
+    if self_site_on; then now=5; fi
     hint=$'SNI 匹配但未通过认证的连接会转给此站。\n站点须支持 TLS 1.3 和 HTTP/2，且证书有效。'
     if mldsa_on; then hint+=$'\n'"已开启 ML-DSA-65，证书链还须超过 $MLDSA_MIN_CHAIN 字节。"; fi
-    option_page c 0 '伪装站点' "$hint" \
-        '自动挑选|选择握手最快的可用站点' '手动输入|指定站点域名' '检测候选站点|查看证书链长度和握手耗时' '候选列表|编辑自动测速的站点'
+    option_page c "$now" '伪装站点' "$hint" \
+        '自动挑选|选择握手最快的可用站点' '手动输入|指定站点域名' '检测候选站点|查看证书链长度和握手耗时' '候选列表|编辑自动测速的站点' "${own[@]}"
     case $c in
         1)
             auto=1
@@ -9661,6 +9707,10 @@ edit_sni() {
             pick_site || return 0
             d=$PICKED_SITE drop=$PICKED_DROP auto=0 ;;
         4) edit_sni_pool; return ;;
+        5)
+            (( ! now )) || return 0
+            confirm_identity_change '改为偷自己' && choose_self_site
+            return ;;
         *) return 0 ;;
     esac
     set_site "$d" "$auto" "$drop" || SNI_BEST_MS=$old_ms
@@ -9674,7 +9724,8 @@ set_site() {
     if [[ $d != "$cur" ]]; then confirm_identity_change "把伪装站点改为 $d" || return 1; fi
     if [[ $d != "$cur" || $(st '.reality.sni_auto // 0') != "$auto" || $drop == 1 ]]; then
         st_filter --arg domain "$d" --argjson auto "$auto" --argjson drop "$drop" \
-            '.reality |= (.sni = $domain | .sni_auto = $auto | if $drop == 1 then .mldsa65 = 0 else . end)' || return 1
+            '.reality |= (.sni = $domain | .sni_auto = $auto | if $drop == 1 then .mldsa65 = 0 else . end
+                | if .self == 1 then .self = 0 | .limit = "orig" else . end)' || return 1
     fi
     if (( ! auto )); then SNI_BEST_MS=0; fi
     return 0
@@ -10169,7 +10220,8 @@ finalize_identity() {
             st_set "$field" "$p"
         fi
     fi
-    if scheme_has_hy2 "$s"; then finalize_hy2 || return 1; fi
+    if scheme_has_hy2 "$s"; then finalize_hy2 || return 1
+    elif self_site_on; then valid_domain "$(st .hy2.domain)" || { die '偷自己还没有填写有效的域名。'; return 1; }; fi
     if needs_enc_keys; then
         private=$(st .enc.server_key) || return 1
         public=$(st .enc.client_key) || return 1
@@ -10304,17 +10356,23 @@ carry_users_from_state() {
         --argjson hy2 "$(scheme_has_hy2 "$new" && scheme_has_hy2 "$old" && echo true || echo false)" '$o[0] as $s
         | .users = $s.users | .landings = $s.landings | .homes = ($s.homes // []) | .outbound = $s.outbound | .bbr = $s.bbr | .core = $s.core
         | .egress = ($s.egress // .egress)
-        | if $s.net.manual == 1 then .net = $s.net else .net.host = (if .net.host == "" or $s.net.host == "" then .net.host else $s.net.host end) end
-        | if $reality then .reality = $s.reality else . end | if $hy2 then .hy2 = $s.hy2 | .site = ($s.site // .site) else . end
-        | if $reality and $o[0].scheme == "reality-hy2" then .reality += {sni: "", sni_auto: 1, limit: "orig"} else . end' || return 1
+        | if $s.net.manual == 1 then .net = $s.net else
+            .net.v4 = (if .net.v4 == "" then ($s.net.v4 // "") else .net.v4 end) | .net.v6 = (if .net.v6 == "" then ($s.net.v6 // "") else .net.v6 end)
+            | .net.v6_link = ($s.net.v6_link // 1)
+            | ($s.net.host // "") as $h | .net.host = (if $h == "" then .net.host elif $h == $s.net.v4 then .net.v4 elif $h == $s.net.v6 then .net.v6 else $h end) end
+        | (if $s.scheme == "reality-hy2" or $s.reality.self == 1 then $s.hy2 else null end) as $own
+        | if $reality then .reality = $s.reality else . end
+        | if $hy2 then .hy2 = $s.hy2 | .site = ($s.site // .site)
+          elif $own != null and (.hy2 != null or $reality) then .hy2 = ($own + (if .hy2 != null then {port: .hy2.port} else {} end)) | .site = $s.site else . end
+        | if $reality and .scheme == "reality-raw" and $own != null then .reality.self = 1 else . end' || return 1
     if ! reverse_supported "$new" && [[ $(homes_json) != '[]' ]]; then
         st_filter '.homes = [] | .users |= map(select(.out | startswith("home") | not))' || return 1
         note_add '这个方案不支持反向代理，内网机器的设置不会保留。'
     fi
     PORT_NOTE=''
     PREVIEW_NOTES=("${PREVIEW_NOTES[@]/确认安装后，将替换现有方案并生成新节点。/沿用现有的 UUID、密钥、落地和出口设置。}")
-    if [[ $new == reality-hy2 && $old == reality-raw ]]; then note_add 'REALITY 会改用你自己的域名，旧 REALITY 链接需要更新。'
-    elif [[ $new == reality-raw ]]; then note_add 'REALITY 会改用其他站点，旧 REALITY 链接需要更新。'; fi
+    if [[ $new == reality-hy2 && $old == reality-raw && $(jq -r '.reality.self // 0' "$STATE") != 1 ]]; then note_add 'REALITY 会改用你自己的域名，旧 REALITY 链接需要更新。'
+    elif [[ $new != hy2 && $old != hy2 ]]; then note_add 'REALITY 继续偷自己，旧 REALITY 链接照常可用。'; fi
     normalize_draft_for_apply
 }
 
@@ -10442,7 +10500,7 @@ status_build() {
         fi
         ui_kv "${proto^^} $port" "$v" "$label"
     done <<< "$rows"
-    if scheme_has_hy2 "$(scheme)"; then cert_status; fi
+    if cert_on; then cert_status; fi
     if mldsa_on; then
         ui_blank
         ui_group 'ML-DSA-65'
@@ -10456,8 +10514,70 @@ status_build() {
     fi
     ui_blank
     tui_item 1 '最近日志' '' '每项服务最多 50 条'
-    TUI_FOOT='回车 查看日志   Esc 返回'
-    TUI_FOOT_PLAIN='1 查看日志   回车 返回'
+    tui_item 2 '检查问题' '' '连不上时先看这里，只检查不修改'
+    TUI_FOOT='上下键 移动   回车 选择   Esc 返回'
+    TUI_FOOT_PLAIN='1 查看日志   2 检查问题   回车 返回'
+}
+
+ck_row() {
+    local color=$C_GREEN
+    case $1 in warn) color=$C_YELLOW ;; bad) color=$C_RED ;; esac
+    ui_kv "$2" "$color$3$C_RESET" "${4:-}"
+}
+
+# Seconds this clock is off, by the time a large site sends along.
+clock_offset() {
+    local host date now
+    for host in www.cloudflare.com www.microsoft.com; do
+        date=$(curl -q -sI --proto '=https' --connect-timeout 4 --max-time 8 "https://$host/" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "date:" {sub(/^[^ ]* /, ""); print; exit}')
+        [[ -n $date ]] && date=$(date -d "$date" +%s 2>/dev/null) && now=$(date +%s) || continue
+        printf '%d' $(( now > date ? now - date : date - now ))
+        return 0
+    done
+    return 1
+}
+
+# Look for the usual reasons why a client cannot connect. Changes nothing.
+show_checks() {
+    local v host tag free
+    ui_page '检查问题' "$(scheme_label "$(scheme)")"
+    ui_line '正在检查，约需几秒…'
+    ui_blank
+    detect_public_ips
+    for tag in 4 6; do
+        v=NET_V$tag; v=${!v}; host=$(st ".net.v$tag")
+        if [[ -z $host ]]; then continue
+        elif [[ -z $v ]]; then ck_row warn "IPv$tag" '没有查到' "链接里是 $host"
+        elif [[ $(ip_key "$v") == "$(ip_key "$host")" ]]; then ck_row ok "IPv$tag" '与链接一致' "$v"
+        else ck_row bad "IPv$tag" '已经变了' "现在是 $v，请在「修改配置」重新应用"; fi
+    done
+    if v=$(clock_offset); then
+        if (( v <= 20 )); then ck_row ok '系统时间' '准确'
+        else ck_row bad '系统时间' "相差 $v 秒" '会导致 SS2022 和证书验证失败，请开启时间同步'; fi
+    else ck_row warn '系统时间' '无法核对'; fi
+    if cert_on; then
+        domain_check "$(st .hy2.domain)"
+        case $DOMAIN_STATE in
+            ok) ck_row ok '域名解析' '正确' "$(st .hy2.domain)" ;;
+            unknown) ck_row warn '域名解析' '无法查询' "$(st .hy2.domain)" ;;
+            *) ck_row bad '域名解析' "$DOMAIN_NOTE" "$(st .hy2.domain)" ;;
+        esac
+        ui_kv '域名证书' "$(cert_summary)"
+    fi
+    if free=$(df -Pk -- "$DATA_DIR" 2>/dev/null | awk 'NR == 2 {print int($4 / 1024)}') && [[ -n $free ]]; then
+        if (( free >= 200 )); then ck_row ok '磁盘空间' '够用' "剩余 $free MB"
+        else ck_row bad '磁盘空间' '快满了' "剩余 $free MB"; fi
+    fi
+    for tag in $(jq -r '(.homes // [])[].tag' "$DRAFT"); do
+        if home_probe "$tag"; then ck_row ok "$(home_label "$tag")" '已连接' "$(home_get "$tag" .name)"
+        else ck_row bad "$(home_label "$tag")" '没有连上' "$(home_get "$tag" .name)"; fi
+    done
+    ui_blank
+    ui_group '都正常还是连不上'
+    ui_note "云安全组须放行：$(fw_wanted | awk '{printf "%s%s", (NR > 1 ? "、" : ""), $0}')"
+    if scheme_has_reality "$(scheme)"; then ui_note 'REALITY：客户端核心太旧会被拒绝，请先更新客户端。'; fi
+    if scheme_has_hy2 "$(scheme)"; then ui_note 'hy2：有的机房或运营商会丢弃 UDP 443，可换一个端口再试。'; fi
+    ui_pause
 }
 
 LOG_SOURCES=() LOG_SERVICE='' LOG_RAW='' LOG_AUTO=1 LOG_FOLLOW=1
@@ -10671,7 +10791,7 @@ action_status() {
         tui_menu status_build "$sel" ''
         sel=$TUI_CUR
         [[ $TUI_KEY == ENTER ]] || exit "$RC_QUIET"
-        logs_menu
+        if [[ ${TUI_IKEYS[$TUI_CUR]} == 2 ]]; then show_checks; else logs_menu; fi
     done
 }
 
@@ -14043,6 +14163,26 @@ update_check_bg() {
     (( monitor )) || set +m
 }
 
+# Replace the installed manager with the current one on GitHub. Nodes and services stay untouched.
+action_self_update() {
+    local new=$STAGE/manager-new.sh cur_v new_v
+    require_state
+    (( STATE_READY )) || return 0
+    ui_blank
+    ui_line '正在从 GitHub 下载…'
+    fetch "$WEB_REPO/main/xray-manager.sh" "$new" || return 1
+    cur_v=$(script_version_of "$SELF_SCRIPT_PATH") || { die "无法确认已安装的脚本：$SELF_SCRIPT_PATH"; return 1; }
+    # The last line starts the program. Without it the download is not complete.
+    new_v=$(script_version_of "$new") && bash -n "$new" 2>>"$STEP_LOG" && [[ $(tail -n 1 -- "$new") == *'main "$@"; fi' ]] ||
+        { die '下载的脚本不完整，现有脚本没有变化。'; return 1; }
+    if [[ $(sha256sum < "$new") == "$(sha256sum < "$SELF_SCRIPT_PATH")" ]]; then ui_ok '脚本已是最新。'; return 0; fi
+    ver_ge "$new_v" "$cur_v" || { die "GitHub 上的版本更旧（v$new_v），没有更新。"; return 1; }
+    atomic_install "$new" "$SELF_SCRIPT_PATH" 700 || return 1
+    ui_ok "脚本已更新${new_v:+（v$new_v）}，节点和服务没有变化。"
+    ui_note '新增的设置在「修改配置」中应用后才会生效。'
+    exit "$RC_RELOAD"
+}
+
 # The page a visitor sees at the domain, and REALITY pointing at this machine's own website.
 
 # Pages live in web/ of the repository. Add one by adding its name here and a file there.
@@ -14050,7 +14190,7 @@ readonly WEB_REPO=https://raw.githubusercontent.com/WhiteMitty/xray-manager
 readonly WEB_BRANCHES='main hy2'
 readonly -a WEB_PAGES=(cat drive search)
 readonly WEB_MAX_FILE=20971520 WEB_MAX_TOTAL=52428800 WEB_MAX_COUNT=2000
-WEB_ERR='' WEB_STAMP=''
+WEB_ERR='' WEB_STAMP='' WEB_SEED=''
 
 web_page_label() {
     case $1 in
@@ -14064,7 +14204,17 @@ web_page_label() {
 
 # REALITY and Hysteria 2 share port 443 and the domain. TCP and UDP must then show one and the
 # same website, so REALITY borrows the handshake of the site on this machine, not a stranger's.
-self_site_on() { [[ $(scheme) == reality-hy2 ]]; }
+# Alone, REALITY can do the same by choice.
+self_site_allowed() { in_list "$1" reality-raw reality-xhttp triple; }
+
+self_site_on() {
+    local s
+    s=$(scheme)
+    [[ $s == reality-hy2 ]] || { self_site_allowed "$s" && [[ $(st .reality.self) == 1 ]]; }
+}
+
+# A domain with a certificate is in use.
+cert_on() { scheme_has_hy2 "$(scheme)" || self_site_on; }
 
 web_on() { self_site_on || { [[ $(scheme) == hy2 && $(st .hy2.masq) == site ]]; }; }
 
@@ -14075,6 +14225,16 @@ sync_self_site() {
     self_site_on || return 0
     st_filter '.reality += {sni: (.hy2.domain // ""), sni_auto: 0, guard: "nginx", limit: "off", mldsa65: 0}
         | .meta.selinux_note = 0 | .site = (.site // {page: "cat", source: "", stamp: ""})'
+}
+
+# Turn on what REALITY needs to show this machine's own website. Asks for a domain if there is none.
+choose_self_site() {
+    hy2_defaults || return 1
+    if [[ -z $(st .hy2.domain) ]]; then ask_domain || return 0
+    elif [[ $DOMAIN_CHECKED != "$(st .hy2.domain)" ]]; then domain_check "$(st .hy2.domain)"; fi
+    st_set .reality.self 1 && sync_self_site || return 1
+    SNI_BEST_MS=0
+    TUI_MSG='已改为偷自己。证书和网页可在下面两项中调整。'
 }
 
 web_page() { st '.site.page // "cat"'; }
@@ -14118,15 +14278,47 @@ web_copy_folder() {
         { WEB_ERR='复制文件夹失败'; return 1; }
 }
 
+# The templates are public, so an unchanged copy would mark every machine that uses one.
+# A line such as <!-- vary: this | or this | or that --> lists stand-ins for its first text.
+# Each machine draws its own with a secret seed, and gets the same page again after an update.
+web_vary() {
+    local file=$1 map=$STAGE/web-vary.txt line sum i=0 sep=' | ' nl=$'\n'
+    local -a opts=()
+    : > "$map"
+    while IFS= read -r line; do
+        line=${line#*'<!-- vary: '}; line=${line%% -->*}
+        mapfile -t opts <<< "${line//"$sep"/$nl}"
+        i=$(( i + 1 ))
+        (( ${#opts[@]} > 1 )) && [[ -n ${opts[0]} ]] || continue
+        sum=$(printf '%s:%s' "$WEB_SEED" "$i" | sha256sum) || return 1
+        printf '%s\n%s\n' "${opts[0]}" "${opts[$(( 16#${sum:0:7} % ${#opts[@]} ))]}" >> "$map"
+    done < <(grep -E '^[[:space:]]*<!-- vary: .* -->[[:space:]]*$' "$file" || true)
+    [[ -s $map ]] || return 0
+    # One pass from left to right, so that a stand-in is never replaced again.
+    LC_ALL=C awk 'NR == FNR {if (FNR % 2) from[++n]=$0; else to[n]=$0; next}
+        /^[ \t]*<!-- vary: .* -->[ \t]*$/ {next}
+        {
+            out=""
+            while (1) {
+                best=0
+                for (i=1; i<=n; i++) {p=index($0, from[i]); if (p && (!best || p < best)) {best=p; k=i}}
+                if (!best) break
+                out=out substr($0, 1, best - 1) to[k]; $0=substr($0, best + length(from[k]))
+            }
+            print out $0
+        }' "$map" "$file" > "$file.new" && mv -f -- "$file.new" "$file"
+}
+
 # Put a page into the staging directory. The files in use stay as they are until the change is applied.
 web_stage() {
     local page=$1 source=$2 dir branch url got=0
-    WEB_ERR='' WEB_STAMP=''
+    WEB_ERR='' WEB_STAMP='' WEB_SEED=$(st .site.seed)
+    [[ -n $WEB_SEED ]] || WEB_SEED=$(rand_hex 16) || return 1
     dir=$(web_stage_dir "$page")
     rm -rf -- "$dir" && mkdir -m 700 -- "$dir" || { WEB_ERR='无法创建临时目录'; return 1; }
     if [[ $page != own ]]; then
         for branch in $WEB_BRANCHES; do
-            if web_download "$WEB_REPO/$branch/web/$page.html" "$dir/index.html"; then got=1; break; fi
+            if web_download "$WEB_REPO/$branch/web/$page.html" "$dir/index.html" && web_vary "$dir/index.html"; then got=1; break; fi
         done
         (( got )) || WEB_ERR="没有从 GitHub 下载到 web/$page.html"
     elif [[ $source == https://* ]]; then
@@ -14161,7 +14353,7 @@ web_prepare() {
     if web_index_ok "$WEB_DIR/$page/index.html"; then
         # Another page of the user's own took the place of this one, for example before going back.
         if [[ $page == own && -n $stamp && $(web_stamp_of "$WEB_DIR/own") != "$stamp" ]]; then
-            if web_stage own "$source"; then st_sets .site.stamp "$WEB_STAMP"
+            if web_stage own "$source"; then web_remember
             else ui_warn "没有找到原来的网页（$WEB_ERR），继续使用现有网页。"; fi
         fi
         return 0
@@ -14169,8 +14361,10 @@ web_prepare() {
     web_stage "$page" "$source" || {
         die "伪装网页「$(web_page_label "$page")」不可用：$WEB_ERR。" '请在「伪装网页」换一个，或使用自己的 HTML。'; return 1;
     }
-    st_sets .site.stamp "$WEB_STAMP"
+    web_remember
 }
+
+web_remember() { st_filter --arg h "$WEB_STAMP" --arg seed "$WEB_SEED" '.site += {stamp: $h, seed: $seed}'; }
 
 # Swap in one directory, so that a visitor never meets half a site.
 web_publish() {
@@ -14200,7 +14394,7 @@ render_nginx_site() {
     version=$(nginx_banner_version "$(LC_ALL=C timeout -k 2 5 nginx -v 2>&1)") || version=0
     if ver_ge "${version%%[-+~]*}" 1.25.1; then h2_line='        http2 on;'; else h2_listen=' http2'; fi
     # Tell browsers about HTTP/3, which Hysteria 2 answers with this same site.
-    if ! hy2_obfs_on; then alt="        add_header Alt-Svc 'h3=\":$(st .hy2.port)\"; ma=86400' always;"; fi
+    if scheme_has_hy2 "$(scheme)" && ! hy2_obfs_on; then alt="        add_header Alt-Svc 'h3=\":$(st .hy2.port)\"; ma=86400' always;"; fi
     target=$domain; [[ $port == 443 ]] || target+=:$port
     cat <<EOT
 
@@ -14323,7 +14517,7 @@ ask_own_page() {
         if ! valid_text_value "$v" || [[ $v != /* && $v != https://* ]]; then ui_warn '请填写 / 开头的完整路径，或 https:// 网址。'; continue; fi
         ui_line '正在读取…'
         if web_stage own "$v"; then
-            st_filter --arg s "$v" --arg h "$WEB_STAMP" '.site = {page: "own", source: $s, stamp: $h}'; return
+            st_filter --arg s "$v" '.site += {page: "own", source: $s}' && web_remember; return
         fi
         ui_warn "$WEB_ERR。"
     done
@@ -14334,7 +14528,8 @@ edit_site() {
     local -a opts=()
     index_of cur "$(web_page)" "${WEB_PAGES[@]}" own
     hint=$'直接打开域名的人会看到这个网页。'
-    if self_site_on; then hint=$'REALITY 与 hy2 共用 443 时，TCP 和 UDP 须是同一个网站，\n所以 REALITY 固定用你自己的域名和网页（偷自己）。'; fi
+    if self_site_on && ! scheme_has_hy2 "$(scheme)"; then hint+=$'\n没有通过 REALITY 认证的连接也会看到它。'
+    elif self_site_on; then hint=$'REALITY 与 hy2 共用 443 时，TCP 和 UDP 须是同一个网站，\n所以 REALITY 固定用你自己的域名和网页（偷自己）。'; fi
     for page in "${WEB_PAGES[@]}"; do opts+=("$(web_page_label "$page")|web/$page.html"); done
     option_page c "$cur" '伪装网页' "$hint" "${opts[@]}" '自己的网页|文件、文件夹或网址'
     [[ -n $c ]] || return 0
@@ -14343,7 +14538,7 @@ edit_site() {
     [[ $c != "$cur" || -z $(st .site.stamp) ]] || return 0
     ui_line '正在下载…'
     if web_stage "$page" ''; then
-        st_filter --arg p "$page" --arg h "$WEB_STAMP" '.site = {page: $p, source: "", stamp: $h}'
+        st_filter --arg p "$page" '.site += {page: $p, source: ""}' && web_remember
     else
         ui_warn "$WEB_ERR。"
         ui_note '请先把网页传到 GitHub 的 web 文件夹，或选「自己的网页」。'
@@ -14362,8 +14557,8 @@ action_web_update() {
     web_stage "$page" "$source" || { die "网页更新失败：$WEB_ERR。现有网页没有变化。"; return 1; }
     if [[ -f $WEB_DIR/$page/index.html && $(web_stamp_of "$WEB_DIR/$page") == "$WEB_STAMP" ]]; then ui_ok '网页已是最新。'; return 0; fi
     web_publish "$page" || return 1
-    # Only the stamp changes in the saved settings.
-    jq --arg h "$WEB_STAMP" '.site.stamp = $h' "$STATE" > "$STAGE/state-web.json" && atomic_install "$STAGE/state-web.json" "$STATE" 600 || return 1
+    # Only the stamp and the seed change in the saved settings.
+    jq --arg h "$WEB_STAMP" --arg seed "$WEB_SEED" '.site += {stamp: $h, seed: $seed}' "$STATE" > "$STAGE/state-web.json" && atomic_install "$STAGE/state-web.json" "$STATE" 600 || return 1
     ui_ok '网页已更新，不用重启服务。'
 }
 
@@ -15025,6 +15220,7 @@ run_top() {
 
 after_action() {
     if (( $1 == 20 )); then exit 0; fi
+    if (( $1 == RC_RELOAD )); then on_main_exit; exec bash "$SELF_SCRIPT_PATH"; fi
     return 0
 }
 
