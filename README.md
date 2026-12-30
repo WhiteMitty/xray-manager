@@ -26,7 +26,7 @@ wget -qO xray-manager.sh https://raw.githubusercontent.com/WhiteMitty/xray-manag
 
 - 复用端口多落地，可直接粘贴订阅进行服务端链式代理。
 - 如果机器有双栈，支持搭建基于 XHTTP 的双栈分离 Reality。
-- Reality 默认做了防偷，出口 IP 可 ban 大陆 IP 和指定域名。
+- Reality 默认做了防偷，出口 IP 默认禁私网、邮局等网段、端口，可选择性禁止域名。
 
 ## 说明
 
