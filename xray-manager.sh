@@ -41,9 +41,11 @@ Xray Manager v$SCRIPT_VERSION
   --import 文件        读取迁移文本并重建节点。加 --yes 时跳过预览
   --nodes              查看分享链接。加 --yes 或重定向输出时列出全部链接
   --uninstall          卸载托管组件和配置
+                       加 --yes 时保留域名证书，加 --force 时一起删除
   -y, --yes            跳过确认，须同时指定操作（如 --install）
                        覆盖已有安装还需 --force
-  --force              仅限安装和导入，跳过确认并允许覆盖已有安装
+  --force              跳过确认。用于安装和导入时允许覆盖已有安装，
+                       用于卸载时同时删除域名证书
   -V, --version        显示脚本版本
   -h, --help           显示帮助
 EOF
@@ -121,6 +123,9 @@ parse_args() {
     fi
     case $CLI_SCHEME in
         hy2|reality-hy2)
+            if [ "$ASSUME_YES" != 1 ] && [ -n "$CLI_DOMAIN$CLI_PAGE" ]; then
+                printf '%s\n' '--domain 和 --page 须与 --yes 同用。手动安装时，请在预览页填写。' >&2; return 1
+            fi
             if [ "$ASSUME_YES" = 1 ] && [ -z "$CLI_DOMAIN" ]; then
                 printf '%s\n' '这个方案需要域名，请加上 --domain 你的域名。' >&2; return 1
             fi ;;
@@ -148,8 +153,10 @@ parse_args() {
         esac
         ACTION=install
     fi
-    if [ "$FORCE" = 1 ] && [ "$ACTION" != install ] && [ "$ACTION" != import ]; then
-        printf '%s\n' '--force 仅用于安装和导入。其他操作跳过确认请用 --yes。' >&2; return 1
+    if [ "$FORCE" = 1 ]; then
+        case $ACTION in install|import|uninstall) ;; *)
+            printf '%s\n' '--force 仅用于安装、导入和卸载。其他操作跳过确认请用 --yes。' >&2; return 1 ;;
+        esac
     fi
     if [ "$ASSUME_YES" = 1 ] && [ "$ACTION" = menu ]; then
         printf '%s\n' '--yes 须同时指定操作，例如 --install、--update 或 --uninstall。' >&2; return 1
@@ -553,10 +560,11 @@ cert_issue() {
         if [[ -n $(listeners tcp 80) ]]; then
             die '现在运行的方案正在使用 TCP 80，无法完成 HTTP 验证。' '请先把用到 80 的端口映射或入站换个端口并应用，再回来更换方案。'; return 1
         fi
-        # acme.sh answers through either one.
-        if ! have socat && ! have python3; then
+        # Without socat acme.sh answers through python3, but closes before it has read the request.
+        # The check then sees a reset connection now and then, so python3 is only the second choice.
+        if ! have socat; then
             pkg_refresh >> "$STEP_LOG" 2>&1 || true
-            pkg_install --no-remove socat >> "$STEP_LOG" 2>&1 || { die '安装 socat 失败，无法完成 HTTP 验证。'; return 1; }
+            pkg_install --no-remove socat >> "$STEP_LOG" 2>&1 || have python3 || { die '安装 socat 失败，无法完成 HTTP 验证。'; return 1; }
         fi
         args+=(--standalone)
     fi
@@ -615,7 +623,7 @@ cert_obtain() {
             if (( rc )); then
                 # Firewall changes need a transaction, so that a failure takes them back.
                 tx_begin repair || return 1
-                fw_sync || return 1
+                fw_sync keep || return 1
             fi
         fi
     fi
@@ -680,7 +688,10 @@ action_renew_cert() {
             ui_ok "$domain 的证书有效，还剩 $days 天。"
             [[ $ACTION == menu ]] || return 0
             ui_note '到期前会自动续期。同一域名每周只能申请 5 次。'
+            # The timer and other sessions need not wait while someone reads this.
+            pause_draft_lock || return 1
             ask_no '现在重新申请？' || return 0
+            resume_draft_lock || return 1
         fi
     fi
     STEP_NO=0 STEP_TOTAL=1
@@ -718,7 +729,7 @@ cert_status() {
     elif timeout -k 2 5 systemctl is-failed --quiet zxray-cert.service 2>/dev/null; then v="${C_YELLOW}上次失败$C_RESET"
     else v="${C_GREEN}已启用$C_RESET"; fi
     ui_kv '自动续期' "$v" '日志：journalctl -u zxray-cert'
-    if web_on; then ui_kv '伪装网页' "$(web_page_label "$(web_page)")" "$(self_site_on && printf 'https://%s' "$domain")"; fi
+    if web_on; then ui_kv '伪装网页' "$(web_page_label "$(web_page)")" "$(! self_site_on || web_url)"; fi
 }
 
 dm_build() {
@@ -766,13 +777,15 @@ set_hy2_domain() {
     st_filter --arg d "$1" '(if (.net.host // "") != "" and .net.host == .hy2.domain then .net.host = $d else . end) | .hy2.domain = $d' && sync_self_site
 }
 
+valid_cf_token() { [[ $1 =~ ^[A-Za-z0-9_-]{30,128}$ ]]; }
+
 ask_cf_token() {
     local v
     input_page --literal '域名证书' 'Cloudflare API Token' $'在 Cloudflare「我的个人资料 → API 令牌」创建。\n选模板「编辑区域 DNS」，区域只选你的主域名。\nToken 仅 root 可读，保存在本机用于续期。'
     while :; do
         read_line 'Token：' v '' literal || return 1
         [[ -n $v ]] || return 1
-        if [[ $v =~ ^[A-Za-z0-9_-]{30,128}$ ]]; then st_sets .hy2.cf_token "$v"; return; fi
+        if valid_cf_token "$v"; then st_secret .hy2.cf_token "$v"; return; fi
         ui_warn 'Token 格式不正确，请复制完整内容。'
     done
 }
@@ -850,6 +863,14 @@ new_uuid() {
         h=$(rand_hex 16)
         printf '%s-%s-4%s-%x%s-%s\n' "${h:0:8}" "${h:8:4}" "${h:13:3}" $(( (16#${h:16:1} & 3) | 8 )) "${h:17:3}" "${h:20:12}"
     fi
+}
+
+# 32 letters and digits, about 190 bits.
+new_password() {
+    local v
+    v=$(openssl rand -base64 72 | tr -d '+/=\n') || return 1
+    [[ ${#v} -ge 32 ]] || return 1
+    printf '%s' "${v:0:32}"
 }
 
 random_path() {
@@ -1373,6 +1394,7 @@ random_free_port() {
                 (( rc == 1 )) || continue 2
             done
             rc=0; port_in_draft "$p" || rc=$?
+            if (( rc == 1 )); then rc=0; udp_in_draft "$p" both || rc=$?; fi
             case $rc in
                 1) printf '%s' "$p"; return 0 ;;
                 2) die '无法读取草稿中的端口。'; return 1 ;;
@@ -1551,7 +1573,7 @@ item_help() {
         split) printf '%s。客户端需同时支持 IPv4 和 IPv6。' "$(split_label)" ;;
         domain) printf '%s\n%s' '域名须在 Cloudflare 解析到本机，代理状态为「仅 DNS」。' '安装时自动申请真证书，之后自动续期。' ;;
         site) printf '%s\n%s' '共用 443 时 REALITY 须偷自己：直接访问域名会看到这个网页。' '可选模板，也可以用自己的 HTML。' ;;
-        hy2) printf '%s' 'Salamander 混淆、伪装响应和拥塞控制。' ;;
+        hy2) printf '%s' '密码、混淆、伪装响应、拥塞控制和 ECH。' ;;
         ssm) printf '%s' '选择加密方式，填写固定密码或生成随机密码。' ;;
         encp) printf '%s' 'VLESS 加密的握手方式、认证方式、外观和填充。' ;;
         guard) printf '%s\n%s' '只允许指定伪装站点的 SNI。' '可用 Nginx 前置或 Xray 内置过滤。' ;;
@@ -1719,7 +1741,8 @@ links_will_change() {
             select(type == "array" and length > 0 and all(.[];
                 (.label | type == "string") and (.link | type == "string" and length > 0)))
             | map([.label, .link]) | sort;
-        def without_pqv: map(.[1] |= (split("&") | map(select(startswith("pqv=") | not)) | join("&"))) | sort;
+        # The name after # stays, wherever pqv stands in the query.
+        def without_pqv: map(.[1] |= (split("#") | .[0] |= (split("&") | map(select(startswith("pqv=") | not)) | join("&")) | join("#"))) | sort;
         select(($before | length) == 1) | [($before[0] | links), ($after | links)]
         | if .[0] == .[1] then 1 elif (.[0] | without_pqv) == (.[1] | without_pqv) then 3 else 0 end
     ' 2>>"$err") || return 2
@@ -1745,9 +1768,15 @@ read_item_fingerprints() {
             reverse) f='[.homes // []]' ;;
             xhttp) f='[.xhttp, (if .xhttp.enc == 1 then (.enc | del(.port, .server_key)) else null end)]' ;;
             split) f='[.xhttp]' ;;
-            domain) f='[.hy2.domain, .hy2.verify, .hy2.cf_token]' ;;
+            domain) f='[.hy2.domain, .hy2.verify, (if .hy2.verify == "dns" then .hy2.cf_token else null end)]' ;;
             site) f='[.site.page // "cat", .site.source // "", .site.stamp // ""]' ;;
-            hy2) f='[.hy2 | del(.port, .domain, .verify, .cf_token)?]' ;;
+            # What a switched off part has left behind does not count.
+            hy2) f='[.hy2.auth, .hy2.cc, (.hy2.obfs // 0),
+                        (if (.hy2.obfs // 0) != 0 then .hy2.obfs_password
+                         else [(if .hy2.ech == 1 then [.hy2.ech_name, .hy2.ech_key] else null end),
+                               (if .scheme == "hy2" then [.hy2.masq, (if .hy2.masq == "proxy" then .hy2.masq_url else null end)] else null end)] end),
+                        [.users[] | select((.pass // "") != "") as $u
+                        | $base[0].users[]? | select(.name == $u.name and (.pass // "") != "" and .pass != $u.pass) | .name]]' ;;
             ssm) f='[.ss.method, .ss.password, [.users[] | select((.port // 0) > 0) | .id]]' ;;
             encp) f='[.enc | del(.port, .server_key)]' ;;
             guard) f='[.reality.guard]' ;;
@@ -1908,6 +1937,10 @@ pc_build() {
             done
             if (( ! shown )); then
                 detail='参数已修改'
+                if [[ $key == hy2 ]]; then
+                    detail=$(jq -r --slurpfile base "$STAGE/pv-base.json" '$base[0].hy2 as $old
+                        | if (.hy2.obfs // 0) == 0 and .hy2.ech == 1 and .hy2.ech_key != $old.ech_key then "ECH 密钥会更换" else "密码已修改" end' "$DRAFT") || return 1
+                fi
                 if [[ $key == ssm ]]; then
                     detail=$(jq -r --slurpfile base "$STAGE/pv-base.json" '
                         $base[0] as $old | [
@@ -2035,6 +2068,7 @@ ask_port() {
         if [[ $__ap_p == 80 && $__ap_proto != udp ]] && cert_needs_port80; then ui_warn 'TCP 80 要留给证书验证。'; continue; fi
         # Only Hysteria 2 listens on UDP alone. It may share a number with a TCP inbound.
         __ap_rc=1; [[ $__ap_proto == udp ]] || { __ap_rc=0; port_in_draft "$__ap_p" || __ap_rc=$?; }
+        if (( __ap_rc == 1 )) && [[ $__ap_proto != tcp ]]; then __ap_rc=0; udp_in_draft "$__ap_p" "$__ap_proto" || __ap_rc=$?; fi
         case $__ap_rc in
             0) ui_warn "本方案已保留端口 $__ap_p。"; continue ;;
             2) die '无法读取草稿中的端口。'; return 1 ;;
@@ -2216,7 +2250,8 @@ sy_build() {
     if [[ $s != ss ]]; then
         SYS_KEYS+=(uuid)
         count=$(jq '[.users[] | select(.out == "direct")] | length' "$DRAFT")
-        tui_item "${#SYS_KEYS[@]}" 'UUID' "$count 个直出身份" '' '管理直出 UUID，或为已有落地入口指定 UUID。'
+        if [[ $s == hy2 ]]; then tui_item "${#SYS_KEYS[@]}" '附加身份' "$(( count - 1 )) 个" '' '多几个直出节点，各有自己的密码。'
+        else tui_item "${#SYS_KEYS[@]}" 'UUID' "$count 个直出身份" '' '管理直出 UUID，或为已有落地入口指定 UUID。'; fi
     fi
     if (( reality )); then
         SYS_KEYS+=(reality_pair)
@@ -3179,7 +3214,9 @@ fw_mutate() {
     done
 }
 
+# With "keep", old rules stay: the services that need them are still running.
 fw_sync() {
+    local keep_old=${1:-}
     local kind r scope zone='' rc records mode auto=0 v6_disabled=0
     local -a old=() keep=() want=() scopes=() split_old=()
     kind=$(fw_kind)
@@ -3257,6 +3294,7 @@ fw_sync() {
             keep+=("$r")
             continue
         fi
+        if [[ $keep_old == keep ]]; then keep+=("$r"); continue; fi
         fw_mutate remove "$scope" "${r#*:}" || return 1
     done
     for r in "${want[@]}"; do
@@ -3360,13 +3398,64 @@ firewall_hints() {
 
 # Hysteria 2 on the Xray core.
 
+readonly ECH_DEFAULT_NAME=www.bing.com
+
 # The domain and its certificate are kept here too when only REALITY uses them.
 hy2_defaults() {
-    st_filter '.hy2 = ({port: 443, domain: "", verify: "http", cf_token: "", obfs: 0, obfs_password: "",
-        masq: "404", masq_url: "", cc: "auto"} + (.hy2 // {})) | .site = ({page: "cat", source: "", stamp: ""} + (.site // {}))' && sync_self_site
+    st_filter '.hy2 = ({port: 443, domain: "", verify: "http", cf_token: "", auth: "password", obfs: 0, obfs_password: "",
+        masq: "404", masq_url: "", cc: "auto", ech: 0, ech_name: "", ech_key: ""} + (.hy2 // {})) | .site = ({page: "cat", source: "", stamp: ""} + (.site // {}))' && sync_self_site
 }
 
-hy2_obfs_on() { [[ $(st .hy2.obfs) == 1 ]]; }
+# Every user has a password of its own. Installations from before that signed in with the UUID.
+readonly JQ_HY2_AUTH='(if .hy2.auth == "password" then "pass" else "id" end) as $auth | .users[] | select((.port // 0) == 0) | .auth = (.[$auth] // "") | '
+
+hy2_own_auth() { [[ $(st .hy2.auth) == password ]]; }
+
+hy2_fill_passwords() {
+    local i pw
+    for i in $(jq -r '.users | to_entries[] | select((.value.port // 0) == 0 and (.value.pass // "") == "") | .key' "$DRAFT"); do
+        pw=$(new_password) && st_secret ".users[$i].pass" "$pw" || { die '生成 HY2 密码失败。'; return 1; }
+    done
+}
+
+# True while some node still signs in with its UUID, as every node did in earlier versions.
+hy2_uses_uuid() {
+    ! hy2_own_auth || jq -e 'any(.users[]; (.port // 0) == 0 and (.pass // "") != "" and .pass == .id)' "$DRAFT" >/dev/null
+}
+
+# Moves an older configuration to passwords. Its links change, so only an editor may call this.
+hy2_adopt_passwords() {
+    scheme_has_hy2 "$(scheme)" && hy2_uses_uuid || return 0
+    st_filter '.hy2.auth = "password" | .users |= map(if .pass == .id then del(.pass) else . end)' && hy2_fill_passwords
+}
+
+valid_hy2_password() { [[ $1 =~ ^[A-Za-z0-9._~-]{16,64}$ ]]; }
+
+# 1 is Salamander, 2 is Gecko. Gecko also splits the handshake and shares the password setting.
+hy2_obfs_on() { [[ $(st .hy2.obfs) == [12] ]]; }
+
+hy2_obfs_label() { case $(st .hy2.obfs) in 1) printf 'Salamander' ;; 2) printf 'Gecko' ;; *) printf '关' ;; esac; }
+
+# ECH hides the domain in the handshake. Scrambled traffic shows no handshake, so it has no use for it.
+hy2_ech_on() { [[ $(st '.hy2.ech // 0') == 1 ]] && ! hy2_obfs_on; }
+
+# The server key is two length-prefixed fields: a private key of 32 bytes, then the public part for clients.
+ech_public() { base64 -d <<< "$1" 2>/dev/null | tail -c +35 | base64 -w 0; }
+
+valid_ech_key() {
+    (( ${#1} >= 100 && ${#1} <= 512 )) && [[ $1 =~ ^AC[A-D][A-Za-z0-9+/]+=*$ && $(ech_public "$1") =~ ^A[A-Za-z0-9+/]{2}[+]DQ[A-Za-z0-9+/]+=*$ ]]
+}
+
+finalize_ech() {
+    local key
+    hy2_ech_on || return 0
+    key=$(st .hy2.ech_key)
+    if [[ -z $key ]]; then
+        key=$(timeout -k 2 15 "$1" tls ech --serverName "$(st .hy2.ech_name)" 2>/dev/null | awk '/ECH server keys:/{getline; print; exit}') && st_secret .hy2.ech_key "$key" ||
+            { die '生成 ECH 密钥失败。' '请关闭 ECH 后重试。'; return 1; }
+    fi
+    valid_ech_key "$key" || { die 'ECH 密钥无效。' '请关闭 ECH 后重试。'; return 1; }
+}
 
 valid_obfs_password() { [[ $1 =~ ^[A-Za-z0-9._~-]{8,64}$ ]]; }
 
@@ -3387,51 +3476,66 @@ hy2_cc_label() {
     case $(st .hy2.cc) in
         bbr) printf '固定 BBR' ;;
         bbr-fast) printf 'BBR 激进' ;;
+        brutal-flat) printf 'Brutal 限速' ;;
         *) printf '自动' ;;
     esac
 }
 
 hy2_summary() {
+    ! hy2_uses_uuid || printf '密码沿用 UUID，'
     # Scrambled traffic cannot answer a browser, so the decoy page has no part in it.
-    if hy2_obfs_on; then printf 'Salamander 开，拥塞控制 %s' "$(hy2_cc_label)"
-    elif self_site_on; then printf 'Salamander 关，拥塞控制 %s' "$(hy2_cc_label)"
-    else printf 'Salamander 关，拥塞控制 %s\n伪装 %s' "$(hy2_cc_label)" "$(hy2_masq_label)"; fi
+    if hy2_obfs_on; then printf '混淆 %s，拥塞控制 %s' "$(hy2_obfs_label)" "$(hy2_cc_label)"
+    else
+        printf '混淆 关，拥塞控制 %s' "$(hy2_cc_label)"
+        if hy2_ech_on; then printf '，ECH %s' "$(st .hy2.ech_name)"; fi
+        self_site_on || printf '\n伪装 %s' "$(hy2_masq_label)"
+    fi
 }
 
 finalize_hy2() {
-    local pw domain
+    local pw domain xray=$1
     domain=$(st .hy2.domain)
     valid_domain "$domain" || { die 'Hysteria 2 还没有填写有效的域名。'; return 1; }
     valid_port "$(st .hy2.port)" || { die 'Hysteria 2 的端口无效。'; return 1; }
     if [[ $(st .hy2.masq) == proxy ]]; then
         valid_masq_url "$(st .hy2.masq_url)" || { die 'Hysteria 2 的伪装网址无效。'; return 1; }
     fi
+    if hy2_own_auth; then
+        hy2_fill_passwords || return 1
+        jq -e '[.users[] | select((.port // 0) == 0) | .pass] | all(.[]; test("^[A-Za-z0-9._~-]{16,64}$")) and length == (unique | length)' "$DRAFT" >/dev/null ||
+            { die 'HY2 密码无效或有重复，请在「Hysteria 2 → 认证密码」更换。'; return 1; }
+    fi
+    finalize_ech "$xray" || return 1
     hy2_obfs_on || return 0
     pw=$(st .hy2.obfs_password)
     if [[ -z $pw ]]; then
-        pw=$(rand_hex 16) && st_sets .hy2.obfs_password "$pw" || return 1
+        pw=$(new_password) && st_secret .hy2.obfs_password "$pw" || return 1
     fi
-    valid_obfs_password "$pw" || { die 'Salamander 密码须为 8-64 位字母、数字或 . _ ~ -。'; return 1; }
+    valid_obfs_password "$pw" || { die '混淆密码须为 8-64 位字母、数字或 . _ ~ -。'; return 1; }
 }
 
-# Users share their UUID with the REALITY inbound, so every landing gets a link here too.
+# The same users as in the REALITY inbound, so every landing gets a link here too.
 hy2_inbound_json() {
-    local listen=$1 sniff=$2 live sock='' dir=''
+    local listen=$1 sniff=$2 live sock='' dir='' ech=''
     if self_site_on; then sock=unix://$NGINX_RUN/h3.sock; elif web_on; then dir=$(web_live_dir); fi
+    if hy2_ech_on; then ech=1; fi
     live=$(cert_live_dir "$(st .hy2.domain)")
-    jq -c --arg l "$listen" --arg live "$live" --argjson sn "$sniff" --arg sock "$sock" --arg dir "$dir" '
+    jq -c --arg l "$listen" --arg live "$live" --argjson sn "$sniff" --arg sock "$sock" --arg dir "$dir" --arg ech "$ech" '
         .hy2 as $h | {tag:"in-hy2", listen:$l, port:$h.port, protocol:"hysteria",
-         settings:{version:2, clients:[.users[] | select((.port // 0) == 0) | {auth:.id, email:.name}]},
+         settings:{version:2, clients:['"$JQ_HY2_AUTH"'{auth, email:.name}]},
          streamSettings:{method:"hysteria", security:"tls",
-            tlsSettings:{alpn:["h3"], rejectUnknownSni:true,
-                certificates:[{certificateFile:($live + "/fullchain.pem"), keyFile:($live + "/key.pem")}]},
+            tlsSettings:({alpn:["h3"], rejectUnknownSni:true,
+                certificates:[{certificateFile:($live + "/fullchain.pem"), keyFile:($live + "/key.pem")}]}
+                + (if $ech == "" then {} else {echServerKeys:$h.ech_key} end)),
             hysteriaSettings:{version:2, masquerade:(if $sock != "" then {type:"proxy", url:$sock}
                 elif $dir != "" then {type:"file", dir:$dir}
                 elif $h.masq == "proxy" then {type:"proxy", url:$h.masq_url, rewriteHost:true}
                 else {type:"404"} end)},
             finalmask:({quicParams:(if $h.cc == "bbr" then {congestion:"bbr"}
-                    elif $h.cc == "bbr-fast" then {congestion:"bbr", bbrProfile:"aggressive"} else {} end)}
-                + (if $h.obfs == 1 then {udp:[{type:"salamander", settings:{password:$h.obfs_password}}]} else {} end))}}
+                    elif $h.cc == "bbr-fast" then {congestion:"bbr", bbrProfile:"aggressive"}
+                    elif $h.cc == "brutal-flat" then {brutalDisableLossCompensation:true} else {} end)}
+                + (if $h.obfs == 1 or $h.obfs == 2 then {udp:[{type:"salamander",
+                    settings:({password:$h.obfs_password} + (if $h.obfs == 2 then {packetSize:"512-1200"} else {} end))}]} else {} end))}}
         + (if $sn == null then {} else {sniffing:$sn} end)' "$DRAFT"
 }
 
@@ -3441,20 +3545,49 @@ readonly HY2_BUFFER_CMD="-+/bin/sh -c 'for f in /proc/sys/net/core/rmem_max /pro
 
 hy2_link_query() {
     printf 'sni=%s' "$(st .hy2.domain)"
-    if hy2_obfs_on; then printf '&obfs=salamander&obfs-password=%s' "$(url_encode "$(st .hy2.obfs_password)")"; fi
+    if hy2_obfs_on; then printf '&obfs=%s&obfs-password=%s' "$(hy2_obfs_label | tr '[:upper:]' '[:lower:]')" "$(url_encode "$(st .hy2.obfs_password)")"; fi
+    if hy2_ech_on; then printf '&ech=%s' "$(url_encode "$(ech_public "$(st .hy2.ech_key)")")"; fi
+}
+
+hy2_auth_label() {
+    if ! hy2_own_auth || jq -e 'any(.users[]; .name == "direct" and (.id // "") != "" and .pass == .id)' "$DRAFT" >/dev/null; then printf '沿用 UUID'
+    elif [[ -z $(jq -r '.users[] | select(.name == "direct") | .pass // ""' "$DRAFT") ]]; then printf '安装时生成'
+    else jq -r '.users[] | select(.name == "direct") | .pass' "$DRAFT"; fi
+}
+
+edit_hy2_password() {
+    local c v cur
+    option_page c 0 '认证密码' '改了以后，客户端需要重新导入 HY2 链接。' \
+        '全部换新|每个节点重新生成 32 位随机密码' '自己填写|只改直出节点'
+    case $c in
+        1) confirm_identity_change '更换全部 HY2 密码' || return 0
+            st_filter '.users |= map(del(.pass))' && hy2_fill_passwords && TUI_MSG='已生成新密码，应用修改后生效。' ;;
+        2) cur=$(jq -r '.users[] | select(.name == "direct") | .pass // ""' "$DRAFT")
+            input_page '认证密码' '直出节点' '' '当前' "${cur:-安装时生成}" '可以填' '16-64 位字母、数字或 . _ ~ -，输入 r 随机生成'
+            while :; do
+                read_line '新密码：' v '' || return 0
+                [[ -n $v && $v != "$cur" ]] || return 0
+                [[ $v != [rR] ]] || v=$(new_password)
+                if ! valid_hy2_password "$v"; then ui_warn '须为 16-64 位字母、数字或 . _ ~ -。'
+                elif jq -e --rawfile v <(printf '%s' "$v") 'any(.users[]; .pass == $v)' "$DRAFT" >/dev/null; then ui_warn '其他节点已在用这个密码。'
+                else st_secret '(.users[] | select(.name == "direct") | .pass)' "$v"; return; fi
+            done ;;
+    esac
 }
 
 hy_build() {
     ui_page 'Hysteria 2'
     if hy2_obfs_on; then
-        tui_item 1 'Salamander' '开' '把流量打乱成随机数据' '只在运营商屏蔽或限速 QUIC 时开启。'
+        tui_item 1 '混淆' "$(hy2_obfs_label)" '把流量打乱成随机数据' '只在运营商屏蔽或限速 QUIC 时开启。'
         tui_item 2 '混淆密码' "$(st .hy2.obfs_password | grep . || printf '安装时生成')" '' '客户端须填同一个密码，已写进节点链接。'
     else
-        tui_item 1 'Salamander' '关' '保持标准 HTTP/3 外观' '只在运营商屏蔽或限速 QUIC 时开启。'
+        tui_item 1 '混淆' '关' '保持标准 HTTP/3 外观' '只在运营商屏蔽或限速 QUIC 时开启。'
         if self_site_on; then tui_item 2 '伪装响应' "$(hy2_masq_label)" '与 REALITY 相同' '两边须是同一个网站，在上一页的「伪装网页」更换。'
         else tui_item 2 '伪装响应' "$(hy2_masq_label)" '' '别人用浏览器访问时看到的内容。'; fi
     fi
-    tui_item 3 '拥塞控制' "$(hy2_cc_label)" '' '自动：客户端填了带宽用 Brutal，没填用 BBR。'
+    tui_item 3 '拥塞控制' "$(hy2_cc_label)" '' '客户端填了带宽时可用 Brutal，没填用 BBR。'
+    tui_item 4 '认证密码' "$(hy2_auth_label)" '' '每个节点各有一个密码，不与 REALITY 共用。'
+    hy2_obfs_on || tui_item 5 'ECH' "$(if hy2_ech_on; then printf '开  外层域名 %s' "$(st .hy2.ech_name)"; else printf '关'; fi)" '' '加密握手里的域名，别人只看到外层域名。'
     TUI_HELP_H=1
     TUI_FOOT='上下键 移动   回车 修改   Esc 返回'
 }
@@ -3467,25 +3600,53 @@ edit_hy2() {
         [[ $TUI_KEY == ENTER ]] || return 0
         case ${TUI_IKEYS[$TUI_CUR]} in
             1)
-                cur=1; ! hy2_obfs_on || cur=2
-                option_page c "$cur" 'Salamander' $'把 QUIC 流量混淆成随机数据，网络屏蔽或限速 QUIC 时使用。\n开启后不再像正常网站，网络正常时建议关闭。' \
-                    '关|标准 HTTP/3 外观' '开|客户端需要同样的混淆密码'
+                cur=$(( $(st '.hy2.obfs // 0') + 1 ))
+                option_page c "$cur" '混淆' $'网络屏蔽或限速 QUIC 时使用，客户端须支持同一种混淆。\n开启后不再像正常网站，网络正常时建议关闭。' \
+                    '关|标准 HTTP/3 外观' 'Salamander|打乱成随机数据，多数客户端支持' 'Gecko|再打散握手包，实验性，支持的客户端少'
                 [[ -n $c && $c != "$cur" ]] || continue
-                confirm_identity_change '切换 Salamander' || continue
-                if [[ $c == 2 && -z $(st .hy2.obfs_password) ]]; then st_sets .hy2.obfs_password "$(rand_hex 16)"; fi
-                st_set .hy2.obfs "$(( c - 1 ))" ;;
+                confirm_identity_change '切换混淆' || continue
+                if [[ $c != 1 && -z $(st .hy2.obfs_password) ]]; then st_secret .hy2.obfs_password "$(new_password)"; fi
+                st_set .hy2.obfs "$(( c - 1 ))"
+                (( c == 1 )) || [[ $(st '.hy2.ech // 0') != 1 ]] || st_set .hy2.ech 0 ;;
             2) if hy2_obfs_on; then edit_obfs_password; elif self_site_on; then edit_site; else edit_masq; fi ;;
             3)
-                index_of cur "$(st .hy2.cc)" auto bbr bbr-fast
-                option_page c "$cur" '拥塞控制' '控制本机发送数据的节奏。' \
-                    '自动|客户端填带宽用 Brutal，否则 BBR' '固定 BBR|忽略客户端填写的带宽' 'BBR 激进|抢占更多带宽，重传也更多'
+                index_of cur "$(st .hy2.cc)" auto brutal-flat bbr bbr-fast
+                option_page c "$cur" '拥塞控制' $'控制本机发送数据的节奏。\n前两项由客户端填写的下行带宽决定速度，没填时都用 BBR。' \
+                    '自动|Brutal，丢包时提速最多 25% 来抵消' 'Brutal 限速|丢包时不额外提速，不超过填写的带宽' \
+                    '固定 BBR|忽略客户端填写的带宽' 'BBR 激进|抢占更多带宽，重传也更多'
                 case $c in
                     1) st_sets .hy2.cc auto ;;
-                    2) st_sets .hy2.cc bbr ;;
-                    3) st_sets .hy2.cc bbr-fast ;;
+                    2) st_sets .hy2.cc brutal-flat ;;
+                    3) st_sets .hy2.cc bbr ;;
+                    4) st_sets .hy2.cc bbr-fast ;;
                 esac ;;
+            4) edit_hy2_password ;;
+            5) edit_ech ;;
         esac
     done
+}
+
+edit_ech() {
+    local c v cur=1 name hint
+    ! hy2_ech_on || cur=2
+    hint=$'加密握手里的域名，别人只看到外层域名。公钥写在链接里，\n不用查 DNS。不支持 ECH 的客户端仍可连接，但不会隐藏域名。'
+    [[ $(scheme) != reality-hy2 ]] || hint+=$'\nREALITY 节点仍会露出同一个域名，同时使用时作用有限。'
+    option_page c "$cur" 'ECH' "$hint" '关|标准握手' '开|隐藏域名，可设置外层域名'
+    case $c in
+        1) [[ $cur == 2 ]] || return 0
+            ask_no '关闭 ECH？带 ech 参数的旧链接会连不上。' || return 0
+            st_filter '.hy2 += {ech: 0, ech_key: ""}' ;;
+        2) name=$(st .hy2.ech_name); [[ -n $name ]] || name=$ECH_DEFAULT_NAME
+            input_page 'ECH' '外层域名' $'别人能看到的域名，填一个常见网站，不要填自己的域名。\n更换后，带 ech 参数的旧链接会连不上。' '当前' "$name"
+            while :; do
+                read_line '外层域名：' v "$name" || return 0
+                v=${v,,}
+                if ! valid_domain "$v"; then ui_warn '域名格式不正确。'
+                elif [[ $v == "$(st .hy2.domain)" ]]; then ui_warn '不能填自己的域名。'
+                elif [[ $cur == 2 && $v == "$name" ]]; then return 0
+                else st_filter --arg n "$v" '.hy2 += {ech: 1, ech_name: $n, ech_key: ""}'; return; fi
+            done ;;
+    esac
 }
 
 edit_obfs_password() {
@@ -3495,8 +3656,8 @@ edit_obfs_password() {
     while :; do
         read_line '新密码：' v "$cur" || return 0
         [[ -n $v && $v != "$cur" ]] || return 0
-        [[ $v != [rR] ]] || v=$(rand_hex 16)
-        if valid_obfs_password "$v"; then st_sets .hy2.obfs_password "$v"; return 0; fi
+        [[ $v != [rR] ]] || v=$(new_password)
+        if valid_obfs_password "$v"; then st_secret .hy2.obfs_password "$v"; return 0; fi
         ui_warn '须为 8-64 位字母、数字或 . _ ~ -。'
     done
 }
@@ -3598,7 +3759,25 @@ set_primary_uuid() { write_custom_uuid primary "$1"; }
 
 add_custom_uuid() { write_custom_uuid add "$1"; }
 
+# Hysteria 2 alone has no use for the UUID itself, only for the user it names.
+edit_hy2_users() {
+    local c name
+    local -a extra=() opts=('新增身份|多一个直出节点，使用自己的密码')
+    mapfile -t extra < <(jq -r '.users[] | select(.out == "direct" and (.name | test("^uuid[0-9]+$"))) | .name' "$DRAFT")
+    for name in "${extra[@]}"; do opts+=("删除 ${name^^}|应用修改后，对应节点失效"); done
+    option_page c 0 '附加身份' '' "${opts[@]}"
+    [[ -n $c ]] || return 0
+    if (( c == 1 )); then
+        if add_custom_uuid "$(new_uuid)"; then TUI_MSG='已新增身份，密码在应用时生成。'; else TUI_MSG=$CREDENTIAL_ERR; fi
+        return 0
+    fi
+    name=${extra[c-2]}
+    ask_no "删除 ${name^^}？应用修改后，对应节点将失效。" || return 0
+    st_filter --arg n "$name" 'del(.users[] | select(.name == $n and .out == "direct"))'
+}
+
 edit_uuid() {
+    if [[ $(scheme) == hy2 ]]; then edit_hy2_users; return; fi
     local choice value title primary row name mode target=direct tag rows
     local -a actions=(add primary) targets=() landing_options=() extra=() opts=('新增 UUID|为本机直出添加身份，保留原身份' '修改主 UUID|指定主节点使用的 UUID')
     mapfile -t extra < <(jq -r '.users[] | select(.out == "direct" and (.name | test("^uuid[0-9]+$")))
@@ -3613,6 +3792,7 @@ edit_uuid() {
     if (( ${#targets[@]} )); then actions+=(landing); opts+=('修改落地入口 UUID|复用此入口的客户端身份'); fi
     local hint=''
     [[ $(scheme) != triple ]] || hint='REALITY 和 VLESS-ENC 共用直出 UUID。修改主 UUID 后，请更新这两个节点。'
+    [[ $(scheme) != reality-hy2 ]] || hint='UUID 只用于 REALITY 节点。HY2 节点使用自己的密码。'
     option_page choice 0 'UUID' "$hint" "${opts[@]}"
     [[ -n $choice ]] || return 0
     mode=${actions[choice-1]}
@@ -3813,6 +3993,9 @@ apply_draft() {
     check_service_ownership || return 1
     if [[ -n $CLI_CORE_TAG ]] && needs_ss_rust; then
         ui_note "当前使用 SS-Rust。--core-version 只指定 Xray 版本。"
+    fi
+    if self_site_on && selinux_enforcing; then
+        die 'SELinux 处于强制模式，用不了 Nginx，也就不能偷自己。' '请换成单独的 hy2，或让 REALITY 借用其他站点。'; return 1
     fi
     plan_cores
     STEP_NO=0
@@ -4130,6 +4313,7 @@ edit_install_draft() {
         cli_first=0
         MODE=modify
         load_state_draft
+        hy2_adopt_passwords
         PREVIEW_NOTES=()
         refresh_net_in_draft
         def=$(scheme_index "$(scheme)")
@@ -4153,6 +4337,7 @@ edit_install_draft() {
                 PORT_NOTE='' SNI_BEST_MS=0
                 sni_stage_begin
                 load_state_draft
+                hy2_adopt_passwords
                 PREVIEW_NOTES=()
                 refresh_net_in_draft
                 [[ -z $CLI_CORE_TAG ]] || st_sets .core.xray "$CLI_CORE_TAG"
@@ -4198,7 +4383,7 @@ show_install_result() {
     ui_rule
     ui_line "输入 ${C_KEY}zxray${C_RESET} 可打开主页。"
     ui_line '在「分享链接」中查看或复制链接。'
-    ! self_site_on || ui_line "用浏览器打开 https://$(st .hy2.domain) 可查看伪装网页。"
+    ! self_site_on || ui_line "用浏览器打开 $(web_url) 可查看伪装网页。"
 }
 
 show_modify_result() {
@@ -4249,6 +4434,8 @@ mt_build() {
     fi
     if jq -e '(.scheme | endswith("hy2")) or .reality.self == 1' "$STATE" >/dev/null 2>&1; then
         tui_item 7 '域名证书' '' '查看有效期，必要时重新申请'
+    fi
+    if jq -e '.scheme == "reality-hy2" or .reality.self == 1 or (.scheme == "hy2" and .hy2.masq == "site")' "$STATE" >/dev/null 2>&1; then
         tui_item 8 '更新网页' '' '重新获取伪装网页，不重启服务'
     fi
     tui_item 9 '更新脚本' '' '从 GitHub 获取最新版，不影响节点'
@@ -4328,14 +4515,17 @@ action_install_cli() {
         if [[ -n $CLI_PAGE && $s == hy2 ]]; then st_sets .hy2.masq site; fi
         if self_site_allowed "$s"; then st_set .reality.self 1; fi
         sync_self_site
-        if [[ -n ${CF_Token:-} ]]; then st_sets .hy2.verify dns; st_sets .hy2.cf_token "$CF_Token"; fi
+        if [[ -n ${CF_Token:-} ]]; then
+            valid_cf_token "$CF_Token" || { die '环境变量 CF_Token 的格式不正确。'; return 1; }
+            st_sets .hy2.verify dns; st_secret .hy2.cf_token "$CF_Token"
+        fi
     fi
     prepare_new_draft
     if scheme_has_reality "$s" && [[ -z $(st .reality.sni) ]]; then
         if (( CLI_MLDSA )); then die '候选列表里没有能用于 ML-DSA-65 的伪装站点。请编辑候选列表，或去掉 --mldsa65。'; else die '候选列表里没有可用的伪装站点。'; fi
         return 1
     fi
-    [[ -n $(st .net.host) ]] || { die '检测不到本机公网地址。'; return 1; }
+    [[ -n $(node_host) ]] || { die '检测不到本机公网地址。'; return 1; }
     apply_draft
     show_install_result
 }
@@ -4756,7 +4946,7 @@ readonly MG_SPEC='基本|方案|.scheme|scheme|all
 基本|BBR|.bbr|bool|all
 基本|防火墙|.firewall|enum:auto=自动放行;off=手动放行|all
 基本|Xray 版本|.core.xray|version|xray
-基本|SS-Rust 版本|.core.ss|version|ss
+基本|SS-Rust 版本|.core.ss|ssversion|ss
 REALITY|端口|.reality.port|port|reality
 REALITY|SNI|.reality.sni|domain|reality
 REALITY|偷自己|.reality.self|bool|self
@@ -4782,8 +4972,8 @@ VLESS-ENC|握手方式|.enc.rtt|enum:1rtt=1-RTT;0rtt=0-RTT|enc
 VLESS-ENC|外观|.enc.shape|enum:random=random;xorpub=xorpub;native=native|enc
 VLESS-ENC|票据有效期|.enc.ticket|ticket|enc
 VLESS-ENC|填充|.enc.pad|enum:off=关;gentle=轻度;aggressive=强;custom=自定义|enc
-VLESS-ENC|客户端填充|.enc.pad_client|padding|encpad
-VLESS-ENC|服务端填充|.enc.pad_server|padding|encpad
+VLESS-ENC|客户端填充|.enc.pad_client|padding|encpadc
+VLESS-ENC|服务端填充|.enc.pad_server|padding|encpads
 VLESS-ENC|私钥|.enc.server_key|enckey|enc
 VLESS-ENC|公钥|.enc.client_key|enckey|enc
 SS2022|端口|.ss.port|port|ss
@@ -4793,9 +4983,13 @@ Hysteria 2|端口|.hy2.port|port|hy2
 Hysteria 2|域名|.hy2.domain|domain|hy2
 Hysteria 2|证书验证|.hy2.verify|enum:http=HTTP;dns=Cloudflare API|hy2
 Hysteria 2|CF Token|.hy2.cf_token|secret|dns
-Hysteria 2|Salamander|.hy2.obfs|bool|hy2
+Hysteria 2|Salamander|.hy2.obfs|bool|never
+Hysteria 2|混淆|.hy2.obfs|enum:0=关;1=Salamander;2=Gecko|hy2
 Hysteria 2|混淆密码|.hy2.obfs_password|secret|obfs
-Hysteria 2|拥塞控制|.hy2.cc|enum:auto=自动;bbr=固定 BBR;bbr-fast=BBR 激进|hy2
+Hysteria 2|拥塞控制|.hy2.cc|enum:auto=自动;brutal-flat=Brutal 限速;bbr=固定 BBR;bbr-fast=BBR 激进|hy2
+Hysteria 2|ECH|.hy2.ech|bool|ech
+Hysteria 2|ECH 域名|.hy2.ech_name|domain|ech
+Hysteria 2|ECH 密钥|.hy2.ech_key|echkey|ech
 Hysteria 2|伪装响应|.hy2.masq|enum:404=返回 404;site=伪装网页;proxy=转发网站|hy2only
 Hysteria 2|转发网址|.hy2.masq_url|secret|masqurl
 域名证书|域名|.hy2.domain|domain|self
@@ -4829,7 +5023,7 @@ mg_table() {
 mg_known() {
     [[ -z ${MG_TYPE["$1/$2"]+x} ]] || return 0
     case $1 in
-        用户) [[ $2 == '直出 UUID' || $2 =~ ^UUID[1-9][0-9]{0,8}$ || $2 =~ ^落地[1-9][0-9]{0,8}\ (UUID|端口|密码)$ || $2 =~ ^内网[1-9][0-9]{0,8}\ UUID$ ]] ;;
+        用户) [[ $2 == '直出 UUID' || $2 == '直出 密码' || $2 =~ ^UUID[1-9][0-9]{0,8}(\ 密码)?$ || $2 =~ ^落地[1-9][0-9]{0,8}\ (UUID|端口|密码)$ || $2 =~ ^内网[1-9][0-9]{0,8}\ (UUID|密码)$ ]] ;;
         落地) [[ $2 =~ ^落地[1-9][0-9]{0,8}\ 链接$ ]] ;;
         反向代理) [[ $2 =~ ^内网[1-9][0-9]{0,8}\ (名称|隧道|访问|范围|映射)$ ]] ;;
         *) return 1 ;;
@@ -4859,11 +5053,13 @@ mg_wanted() {
         split) scheme_is_split "$s" ;;
         enc) needs_enc_keys ;;
         encport) scheme_has_enc_inbound "$s" ;;
-        encpad) needs_enc_keys && [[ $(st .enc.pad) == custom ]] ;;
+        encpadc) needs_enc_keys && [[ $(st .enc.pad) == custom && -n $(st .enc.pad_client) ]] ;;
+        encpads) needs_enc_keys && [[ $(st .enc.pad) == custom && -n $(st .enc.pad_server) ]] ;;
         hy2) scheme_has_hy2 "$s" ;;
         hy2only) [[ $s == hy2 ]] ;;
         dns) scheme_has_hy2 "$s" && [[ -n $(st .hy2.cf_token) ]] ;;
         obfs) scheme_has_hy2 "$s" && [[ -n $(st .hy2.obfs_password) ]] ;;
+        ech) scheme_has_hy2 "$s" && hy2_ech_on ;;
         masqurl) [[ $s == hy2 && -n $(st .hy2.masq_url) ]] ;;
         web) web_on ;;
         own) web_on && [[ $(web_page) == own ]] ;;
@@ -4877,11 +5073,12 @@ mg_section() { printf '\n[ %s ]\n' "$1"; }
 
 # Colons line up whatever the label is made of: a Chinese character takes two columns.
 # Long values are broken here rather than by the terminal, and go on below their own start.
+# One with a space stays whole: reading it back trims both ends of every line.
 mg_row() {
     local label=$1 value=$2 w indent
     str_width "$label" w
     printf '%s%*s : ' "$label" $(( MG_LABEL_W > w ? MG_LABEL_W - w : 0 )) ''
-    if [[ $value == *[!\ -~]* ]] || (( ${#value} <= MG_VALUE_W )); then printf '%s\n' "$value"; return 0; fi
+    if [[ $value == *[!!-~]* ]] || (( ${#value} <= MG_VALUE_W )); then printf '%s\n' "$value"; return 0; fi
     printf -v indent '%*s' $(( MG_LABEL_W + 3 )) ''
     printf '%s\n' "${value:0:MG_VALUE_W}"
     value=${value:MG_VALUE_W}
@@ -4942,17 +5139,22 @@ mg_write_body() {
 
 # In the order of the subscription, which the links keep after a restore.
 mg_write_users() {
-    local name id out port tag link rows
-    rows=$(jq -r '.users[] | [.name, .out, (.port // 0), .id // ""] | @tsv' "$DRAFT") || return 1
+    local name id out port tag link rows label pass own=0
+    if scheme_has_hy2 "$(scheme)"; then own=1; hy2_own_auth || own=2; fi
+    rows=$(jq -r '.users[] | [.name, .out, (.port // 0), .id // "", .pass // ""] | @tsv' "$DRAFT") || return 1
     if [[ $(scheme) != ss || $rows == *$'\n'* ]]; then mg_section 用户; fi
-    while IFS=$'\t' read -r name out port id; do
+    while IFS=$'\t' read -r name out port id pass; do
         if (( port > 0 )); then
             mg_row "落地${out#landing} 端口" "$port"
             mg_row "落地${out#landing} 密码" "$id"
         elif [[ $(scheme) == ss ]]; then continue
-        elif [[ $name == direct ]]; then mg_row '直出 UUID' "$id"
-        elif [[ $out == direct ]]; then mg_row "UUID${name#uuid}" "$id"
-        else mg_row "$(landing_label "$out") UUID" "$id"; fi
+        else
+            if [[ $name == direct ]]; then label=直出; mg_row '直出 UUID' "$id"
+            elif [[ $out == direct ]]; then label=UUID${name#uuid}; mg_row "$label" "$id"
+            else label=$(landing_label "$out"); mg_row "$label UUID" "$id"; fi
+            (( own < 2 )) || pass=$id
+            if (( own )) && [[ -n $pass ]]; then mg_row "$label 密码" "$pass"; fi
+        fi
     done <<< "$rows"
     # Names in landing links may hold any character. Encoded, they survive every copy.
     mg_write_landings && mg_write_homes
@@ -5083,11 +5285,13 @@ mg_store() {
         ipv4) valid_ipv4 "$v" && printf '%s' "$v" ;;
         ipv6) valid_ipv6 "$v" && printf '%s' "$v" ;;
         version) [[ $v =~ ^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$ ]] && printf '%s' "$v" ;;
+        ssversion) { [[ $v == latest ]] || { [[ $v == v* ]] && valid_ss_version "${v#v}"; }; } && printf '%s' "$v" ;;
         key:*) valid_raw_key "$v" "${type#key:}" && printf '%s' "$v" ;;
         enckey) { valid_raw_key "$v" 32 || valid_raw_key "$v" 64 || valid_raw_key "$v" 1184; } && printf '%s' "$v" ;;
         ticket) valid_enc_ticket "${v%s}" && printf '%s' "$v" ;;
         padding) valid_padding "$v" && printf '%s' "$v" ;;
         path) [[ $v =~ ^/[A-Za-z0-9._/-]{0,63}$ ]] && printf '%s' "$v" ;;
+        echkey) valid_ech_key "$v" && printf '%s' "$v" ;;
         secret) [[ $v != *[!!-~]* && ${#v} -le 512 ]] && printf '%s' "$v" ;;
         *) valid_text_value "$v" && printf '%s' "$v" ;;
     esac
@@ -5122,7 +5326,10 @@ mg_set_homes() {
         [[ ${MG_VAL["反向代理/$l 隧道"]:-} =~ $VLESS_UUID_RE ]] || { MG_ERR="[反向代理] $l 隧道无效"; return 1; }
         [[ -n ${MG_VAL["用户/$l UUID"]:-} ]] || { MG_ERR="缺少$l 的用户"; return 1; }
         access=$(mg_store "enum:$MG_ACCESS" "${MG_VAL["反向代理/$l 访问"]:-}") || { MG_ERR="[反向代理] $l 访问无效"; return 1; }
-        nets=$(mg_store list "${MG_VAL["反向代理/$l 范围"]:-无}") || return 1
+        nets=${MG_VAL["反向代理/$l 范围"]:-无}; [[ $nets != 无 ]] || nets=''
+        read_home_nets "$nets" || { MG_ERR="[反向代理] $l 范围无效：$HOME_NET_BAD"; return 1; }
+        nets=$HOME_NETS
+        [[ $access != @(lan|both) || $nets != '[]' ]] || { MG_ERR="[反向代理] $l 还没有填写内网范围"; return 1; }
         maps='[]'; list=()
         [[ ${MG_VAL["反向代理/$l 映射"]:-无} == 无 ]] || IFS=, read -r -a list <<< "${MG_VAL["反向代理/$l 映射"]}"
         for one in "${list[@]}"; do
@@ -5132,34 +5339,42 @@ mg_set_homes() {
             fi
             maps=$(jq -c --argjson p "$(( 10#$port ))" --arg n "${net/+/,}" --arg h "$host" --argjson to "$to" '. + [{port:$p, net:$n, host:$h, to:$to}]' <<< "$maps") || return 1
         done
-        jq -cn --arg t "home$n" --arg name "${MG_VAL[$key]}" --arg key "${MG_VAL["反向代理/$l 隧道"]}" --arg a "$access" --argjson nets "$nets" --argjson maps "$maps" \
+        jq -cn --arg t "home$n" --arg name "${MG_VAL[$key]}" --rawfile key <(printf '%s' "${MG_VAL["反向代理/$l 隧道"]}") --arg a "$access" --argjson nets "$nets" --argjson maps "$maps" \
             '{tag:$t, name:$name, key:$key, access:$a, nets:$nets, maps:$maps}' >> "$homes" || return 1
     done
     [[ ! -s $homes ]] || st_filter --slurpfile h "$homes" '.homes = $h'
 }
 
 mg_set_users() {
-    local key label id n tag users=$STAGE/mg-users.ndjson landings=$STAGE/mg-landings.ndjson
+    local s key label id n tag users=$STAGE/mg-users.ndjson landings=$STAGE/mg-landings.ndjson
     local -A row=() have_link=()
     : > "$users"; : > "$landings"
+    s=$(scheme)
     for key in "${MG_KEYS[@]}"; do
         label=${key#*/}
+        # Only SS2022 has an entrance of its own for each landing. The scheme may have been edited by hand.
+        if [[ $key == 用户/* ]]; then
+            if [[ $s == ss ]]; then [[ $label == 落地*\ @(端口|密码) ]]; else [[ $label != *\ 端口 ]]; fi ||
+                { MG_ERR="[用户] $label 与方案 $s 不符"; return 1; }
+        fi
+        [[ $key != 用户/* || $label != *' 密码' || $(scheme) == ss ]] || valid_hy2_password "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
         case $key in
+            用户/内网*' 密码'|用户/UUID*' 密码') continue ;;
             '用户/直出 UUID') valid_vless_id "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
-                jq -cn --arg id "${MG_VAL[$key]}" '{name:"direct", id:$id, out:"direct"}' >> "$users" ;;
+                jq -cn --rawfile id <(printf '%s' "${MG_VAL[$key]}") '{name:"direct", id:$id, out:"direct"}' >> "$users" ;;
             用户/UUID*) valid_vless_id "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
-                jq -cn --arg id "${MG_VAL[$key]}" --arg n "uuid${label#UUID}" '{name:$n, id:$id, out:"direct"}' >> "$users" ;;
+                jq -cn --rawfile id <(printf '%s' "${MG_VAL[$key]}") --arg n "uuid${label#UUID}" '{name:$n, id:$id, out:"direct"}' >> "$users" ;;
             用户/内网*) valid_vless_id "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
                 n=${label#内网}; n=${n%% *}
                 [[ -n ${MG_VAL["反向代理/内网$n 名称"]:-} ]] || { MG_ERR="缺少内网$n 的设置"; return 1; }
-                jq -cn --arg id "${MG_VAL[$key]}" --arg t "home$n" '{name:$t, id:$id, out:$t}' >> "$users" ;;
+                jq -cn --rawfile id <(printf '%s' "${MG_VAL[$key]}") --arg t "home$n" '{name:$t, id:$id, out:$t}' >> "$users" ;;
             用户/落地*)
                 n=${label#落地}; n=${n%% *}
                 case $label in
                     *' UUID') valid_vless_id "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
-                        jq -cn --arg id "${MG_VAL[$key]}" --arg t "landing$n" '{name:$t, id:$id, out:$t}' >> "$users" ;;
+                        jq -cn --rawfile id <(printf '%s' "${MG_VAL[$key]}") --arg t "landing$n" '{name:$t, id:$id, out:$t}' >> "$users" ;;
                     *' 端口') valid_port "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
-                        jq -cn --arg id "${MG_VAL["用户/落地$n 密码"]:-}" --arg t "landing$n" --argjson p "$(( 10#${MG_VAL[$key]} ))" '{name:$t, id:$id, out:$t, port:$p}' >> "$users" ;;
+                        jq -cn --rawfile id <(printf '%s' "${MG_VAL["用户/落地$n 密码"]:-}") --arg t "landing$n" --argjson p "$(( 10#${MG_VAL[$key]} ))" '{name:$t, id:$id, out:$t, port:$p}' >> "$users" ;;
                     *) continue ;;
                 esac
                 row[$n]=1 ;;
@@ -5178,7 +5393,16 @@ mg_set_users() {
         # Its direct entrance has no row of its own.
         { echo '{"name":"direct","id":"","out":"direct"}'; cat -- "$users"; } > "$users.all" && mv -f -- "$users.all" "$users" || return 1
     elif [[ -z ${MG_VAL['用户/直出 UUID']:-} ]]; then MG_ERR='缺少直出 UUID'; return 1; fi
-    st_filter --slurpfile u "$users" --slurpfile l "$landings" '.users = $u | .landings = $l'
+    st_filter --slurpfile u "$users" --slurpfile l "$landings" '.users = $u | .landings = $l' || return 1
+    scheme_has_hy2 "$(scheme)" || return 0
+    # In a text of an earlier version the UUID is the password. Keeping it keeps the links.
+    st_filter '.users |= map(.pass = .id)' || return 1
+    for key in "${MG_KEYS[@]}"; do
+        [[ $key == 用户/*' 密码' ]] || continue
+        label=${key#用户/}; label=${label% 密码}
+        case $label in 直出) tag=direct ;; UUID*) tag=uuid${label#UUID} ;; 落地*) tag=landing${label#落地} ;; *) tag=home${label#内网} ;; esac
+        st_filter --arg t "$tag" --rawfile v <(printf '%s' "${MG_VAL[$key]}") '(.users[] | select(.name == $t) | .pass) = $v' || return 1
+    done
 }
 
 # Turn the text into a draft. What it does not mention keeps the default of a new installation.
@@ -5193,10 +5417,11 @@ mg_build_draft() {
         [[ -n ${MG_PATH[$key]:-} && ${MG_PATH[$key]} != - ]] || continue
         type=${MG_TYPE[$key]}
         value=$(mg_store "$type" "${MG_VAL[$key]}") || { MG_ERR="[${key%%/*}] ${key#*/} 的内容不完整或格式不对"; return 1; }
-        case $type in bool|deny|port|number|numbers|limits|list|json) ;; *) value=$(jq -cn --arg v "$value" '$v') || return 1 ;; esac
+        case $type in bool|deny|port|number|numbers|limits|list|json) ;; *) value=$(printf '%s' "$value" | jq -Rs .) || return 1 ;; esac
         printf '{"p":"%s","v":%s}\n' "${MG_PATH[$key]#.}" "$value" >> "$patch"
     done
     st_filter --slurpfile rows "$patch" 'reduce $rows[] as $r (.; setpath($r.p | split("."); $r.v))
+        | (if (.hy2.obfs? | type) == "string" then .hy2.obfs |= tonumber else . end)
         | .name_initialized = 1 | .reality.sni_auto = 0 | .reality.short_id = (.reality.short_ids[0]? // "")' || return 1
     if scheme_has_ss "$s"; then
         value=$(ss_key_bytes "$(st .ss.method)") && valid_ss_password "$(st .ss.password)" "$value" saved || { MG_ERR='[SS2022] 密码长度或格式不对'; return 1; }
@@ -5205,7 +5430,7 @@ mg_build_draft() {
     mg_set_users || return 1
     mg_set_homes || return 1
     mg_set_net || return 1
-    if web_on && [[ $(web_page) == own && $(st .site.source) != https://* && ! -e $(st .site.source) ]]; then
+    if web_on && [[ $(web_page) == own && $(st .site.source) != https://* && ! -e $(st .site.source) ]] && ! web_source_installed; then
         note_add "本机没有 $(st .site.source)，先用猫咪网站。传上来后可在「伪装网页」换回。"
         st_filter '.site = {page:"cat", source:"", stamp:""}' || return 1
     fi
@@ -5318,7 +5543,7 @@ mg_load() {
 }
 
 mg_edit_import() {
-    local STATE=$STAGE/editor-state.json SNI_POOL_FILE=$STAGE/editor-pool.txt domain
+    local STATE=$STAGE/editor-state.json SNI_POOL_FILE=$STAGE/editor-pool.txt domain note
     sni_stage_begin
     MODE=new
     [[ -z $CLI_CORE_TAG ]] || MG_VAL['基本/Xray 版本']=$CLI_CORE_TAG
@@ -5328,7 +5553,11 @@ mg_edit_import() {
         domain_check "$domain"
         case $DOMAIN_STATE in ok) ;; unknown) note_add "请确认 $domain 已解析到本机。" ;; *) note_add "$domain：$DOMAIN_NOTE。请先在 Cloudflare 改好记录。" ;; esac
     fi
-    (( ! ASSUME_YES )) || return 0
+    if (( ASSUME_YES )); then
+        # Without the preview page nobody would see these.
+        for note in "${PREVIEW_NOTES[@]}"; do ui_note "$note"; done
+        return 0
+    fi
     preview_loop
     [[ $PREVIEW_RESULT == 0 ]] || exit "$RC_QUIET"
 }
@@ -6466,15 +6695,16 @@ render_nodes() {
     fi
 
     if scheme_has_hy2 "$s"; then
-        local query
+        local query hy_rows
         port=$(st .hy2.port)
         query=$(hy2_link_query)
-        while IFS=$'\t' read -r user_port name outtag id; do
-            [[ $user_port == 0 ]] || continue
+        # Entries of a map-only home stay without a link, as above.
+        hy_rows=$(jq -r '[(.homes // [])[] | select(.access == "map") | .tag] as $hidden | '"$JQ_HY2_AUTH"'select(.out as $o | $hidden | index($o) | not) | [.name, .out, (.auth | @uri)] | @tsv' "$DRAFT") || return 1
+        while IFS=$'\t' read -r name outtag id; do
             label=$(node_label HY2 "$outtag" "$name" "$node_prefix")
             link="hysteria2://$id@$hu:$port/?$query#$(url_encode "$label")"
             node_add_with_v6 "$label" "$link" "$host" "$port" "$v6" || return 1
-        done <<< "$rows"
+        done <<< "$hy_rows"
     fi
 
     if scheme_has_enc_inbound "$s"; then
@@ -6540,7 +6770,7 @@ render_info() {
         printf '\n出站    %s\n' "$(outbound_label "$(st .outbound)")"
         printf '直出限制  %s\n' "$(egress_label)"
         if scheme_has_reality "$s"; then
-            if self_site_on; then printf '网站    https://%s（%s），REALITY 偷自己\n' "$(st .hy2.domain)" "$(web_page_label "$(web_page)")"; fi
+            if self_site_on; then printf '网站    %s（%s），REALITY 偷自己\n' "$(web_url)" "$(web_page_label "$(web_page)")"; fi
             if [[ $(st .reality.guard) == nginx ]]; then printf '防护    Nginx SNI 过滤\n'
             else printf '防护    Xray 内置 SNI 过滤\n'; fi
             limit_text | sed '1s/^/限速    /; 2,$s/^/        /'
@@ -7861,6 +8091,9 @@ home_rules() {
 
 validate_homes() {
     local rows tag key nets target port host to
+    # Without a network a node for the LAN would reach nothing.
+    tag=$(jq -r '[(.homes // [])[] | select((.access == "lan" or .access == "both") and (.nets | length) == 0) | .tag][0] // ""' "$DRAFT") || return 1
+    [[ -z $tag ]] || { die "$(home_label "$tag") 还没有填写内网范围。"; return 1; }
     rows=$(jq -r '(.homes // [])[] | [.tag, .key, (.nets | join(","))] | @tsv' "$DRAFT") || { die '反向代理的设置无法读取。'; return 1; }
     [[ -n $rows ]] || return 0
     reverse_supported "$(scheme)" || { die '当前方案不支持反向代理。'; return 1; }
@@ -7892,7 +8125,7 @@ reverse_link_json() {
         net=xhttp
         if [[ $(st .xhttp.enc) == 1 ]]; then enc=$(enc_string client); else flow=''; fi
     elif [[ $s == enc ]]; then enc=$(enc_string client); fi
-    jq -c --arg id "$id" --arg a "$address" --argjson p "$port" --arg back "$back" --arg flow "$flow" --arg net "$net" \
+    jq -c --rawfile id <(printf '%s' "$id") --arg a "$address" --argjson p "$port" --arg back "$back" --arg flow "$flow" --arg net "$net" \
         --rawfile enc <(printf '%s' "$enc") --arg sid "$(if scheme_has_reality "$s"; then reality_short_id; fi)" \
         --argjson reality "$(if scheme_has_reality "$s"; then echo true; else echo false; fi)" --argjson pq "$(if mldsa_on; then echo true; else echo false; fi)" '
         {tag:"to-vps", protocol:"vless", settings:({address:$a, port:$p, id:$id, encryption:$enc}
@@ -7913,7 +8146,7 @@ home_client_json() {
     if ver_ge "$version" 26.12.22; then key=firewall; fi
     link=$(reverse_link_json "$(home_get "$tag" .key)" "$(st .net.host)" "$(reverse_entry_port)" from-vps) &&
         answer=$(block_outbound_json "$version" answer http) || return 1
-    jq --arg t "$tag" --arg key "$key" --arg probe "$HOME_PROBE" --argjson link "$link" --argjson answer "$answer" '
+    jq --arg t "$tag" --arg key "$key" --arg probe "$HOME_PROBE" --slurpfile link <(printf '%s' "$link") --argjson answer "$answer" '
         (.homes[] | select(.tag == $t)) as $h
         | ["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.0.0.0/24","192.168.0.0/16",
            "198.18.0.0/15","224.0.0.0/3","::/127","fc00::/7","fe80::/10","ff00::/8"] as $private
@@ -7924,7 +8157,7 @@ home_client_json() {
                 + (if ($h.access == "lan" or $h.access == "both") and ($h.nets | length) > 0 then [{action:"allow", network:"tcp,udp", ip:$h.nets}] else [] end)
                 + (if $h.access == "exit" or $h.access == "both" then [{action:"block", ip:$private}, {action:"allow", network:"tcp,udp"}] else [] end)
                 + [{action:"block"}])}},
-             $answer, $link],
+             $answer, $link[0]],
            routing:{domainStrategy:"AsIs", rules:[
              {type:"field", inboundTag:["from-vps"], domain:["full:" + $probe], outboundTag:"answer"},
              {type:"field", inboundTag:["from-vps"], outboundTag:"home"}]}}' "$DRAFT"
@@ -7950,7 +8183,7 @@ homes_report() {
         if ! grep -q "^$tag " "$STAGE/homes-before.txt" 2>/dev/null; then fresh+="${fresh:+、}$(home_label "$tag")"
         elif ! grep -Fxq "$tag $sum" "$STAGE/homes-before.txt"; then changed+="${changed:+、}$(home_label "$tag")"; fi
     done < <(homes_snapshot)
-    [[ -z $fresh ]] || ui_warn "$fresh 还要在内网机器上安装。配置在主页「反向代理」。"
+    [[ -z $fresh ]] || ui_warn "$fresh 还要在内网机器上安装，见主页「反向代理」。"
     [[ -z $changed ]] || ui_warn "$changed 的内网端配置有变，请到主页「反向代理」重新复制。"
 }
 
@@ -7992,6 +8225,50 @@ reverse_value() {
     if (( n == 0 )); then printf '关\t从外面访问没有公网 IP 的机器'; return 0; fi
     printf '%s 台内网机器' "$n"
     for tag in $(jq -r '(.homes // [])[].tag' "$DRAFT"); do printf '\n\t%s  %s，%s' "$(home_label "$tag")" "$(home_get "$tag" .name)" "$(home_summary "$tag")"; done
+}
+
+# Which other machine covers part of the same addresses? A client could not tell the two apart.
+homes_same_net() {
+    local tag=$1 other a b
+    local -a mine=() theirs=()
+    home_uses_nets "$tag" || return 1
+    mapfile -t mine < <(home_get "$tag" '.nets[]')
+    for other in $(jq -r --arg t "$tag" '(.homes // [])[] | select(.tag != $t) | .tag' "$DRAFT"); do
+        home_uses_nets "$other" || continue
+        mapfile -t theirs < <(home_get "$other" '.nets[]')
+        for a in "${mine[@]}"; do for b in "${theirs[@]}"; do
+            if nets_overlap "$a" "$b"; then home_label "$other"; return 0; fi
+        done; done
+    done
+    return 1
+}
+
+home_uses_nets() { [[ $(home_get "$1" .access) == @(lan|both) ]]; }
+
+nets_overlap() {
+    local bits other
+    [[ $1 != "$2" ]] || return 0
+    [[ $1 != *:* && $2 != *:* ]] || return 1
+    bits=$(( 10#${1##*/} )) other=$(( 10#${2##*/} )); (( bits <= other )) || bits=$other
+    (( ($(ipv4_number "${1%/*}") >> (32 - bits)) == ($(ipv4_number "${2%/*}") >> (32 - bits)) ))
+}
+
+home_net_warning() {
+    local other
+    other=$(homes_same_net "$1") || return 0
+    printf '%s与%s的网段重叠，无法同时访问，建议改用不同网段。' "$(home_label "$1")" "$other"
+}
+
+# What the node link of this machine is good for.
+home_usage() {
+    local nets node
+    nets=$(home_get "$1" '.nets | join("、")'); node="「…-$(home_label "$1")」节点"
+    case $(home_get "$1" .access) in
+        both) printf '%s能访问 %s，其他网站也从那边的宽带出去。' "$node" "$nets" ;;
+        lan) printf '%s只能访问 %s，不能上网。' "$node" "$nets" ;;
+        exit) printf '%s只用那边的宽带上网，不能访问内网。' "$node" ;;
+        *) printf '没有节点链接，直接访问 VPS 上映射的端口。' ;;
+    esac
 }
 
 # Put each machine next to its former self, so that deleting one does not shift the rest.
@@ -8050,61 +8327,100 @@ ask_home_name() {
     done
 }
 
+# 192.168.9.1 and 192.168.9.1/24 both stand for the network 192.168.9.0/24.
+tidy_home_net() {
+    local ip=${1%%/*} bits=24 n
+    if ! valid_ipv4 "$ip"; then printf '%s' "$1"; return 0; fi
+    if [[ $1 == */* ]]; then bits=${1#*/}; fi
+    if [[ ! $bits =~ ^[0-9]{1,2}$ ]] || (( 10#$bits < 8 || 10#$bits > 32 )); then printf '%s' "$1"; return 0; fi
+    bits=$(( 10#$bits )); n=$(ipv4_number "$ip"); n=$(( n >> (32 - bits) << (32 - bits) ))
+    printf '%d.%d.%d.%d/%d' $(( n >> 24 )) $(( n >> 16 & 255 )) $(( n >> 8 & 255 )) $(( n & 255 )) "$bits"
+}
+
+# Read networks as people write them. HOME_NETS gets the list, HOME_NET_BAD the first entry that is not one.
+read_home_nets() {
+    local one list=${1//[，、 ]/,} tidy=''
+    local -a parts=()
+    HOME_NETS='[]' HOME_NET_BAD=''
+    IFS=, read -r -a parts <<< "$list"
+    for one in "${parts[@]}"; do
+        [[ -n $one ]] || continue
+        one=$(tidy_home_net "$one")
+        valid_home_net "$one" || { HOME_NET_BAD=$one; return 1; }
+        tidy+=${tidy:+,}$one
+    done
+    HOME_NETS=$(jq -cn --arg v "$tidy" '$v | split(",") | map(select(length > 0)) | unique')
+}
+
 ask_home_nets() {
-    local __hr_v __hr_one __hr_bad __hr_list
+    local __hr_v __hr_text
     while :; do
         read_line '内网范围：' __hr_v "$2" || return 1
         [[ -n $__hr_v ]] || return 1
-        __hr_bad='' __hr_list=${__hr_v//[，、 ]/,}
-        for __hr_one in ${__hr_list//,/ }; do valid_home_net "$__hr_one" || __hr_bad=$__hr_one; done
-        if [[ -z $__hr_bad ]]; then
-            printf -v "$1" '%s' "$(jq -cn --arg v "$__hr_list" '$v | split(",") | map(select(length > 0)) | unique')"; return 0
+        if read_home_nets "$__hr_v" && [[ $HOME_NETS != '[]' ]]; then
+            __hr_text=$(jq -r 'join(",")' <<< "$HOME_NETS")
+            [[ $__hr_text == "$__hr_v" ]] || ui_note "按 $__hr_text 保存。"
+            printf -v "$1" '%s' "$HOME_NETS"; return 0
         fi
-        ui_warn "格式不正确：$__hr_bad。例如 192.168.1.0/24，多个用逗号分开。"
+        ui_warn "格式不正确${HOME_NET_BAD:+：$HOME_NET_BAD}。例如 192.168.1.0/24，多个用逗号分开。"
     done
 }
 
 choose_home_access() {
     local __ha_c __ha_cur
-    index_of __ha_cur "$2" lan both exit map
+    __ha_cur=0
+    [[ -z $2 ]] || index_of __ha_cur "$2" both exit lan map
     option_page __ha_c "$__ha_cur" '访问方式' '会多一条节点链接，用它的流量全部送到这台内网机器。' \
-        '访问内网|只能到设定的内网范围，推荐' '内网和上网|访问内网，其他网站也从它出去' \
-        '从它上网|借用它的宽带 IP，不能访问内网' '只用端口映射|不提供节点链接'
+        '内网和上网|能进内网，也用它的宽带上网，适合自用' '从它上网|只用它的宽带上网，适合分给别人' \
+        '访问内网|只能到设定的网段，不能上网' '只用端口映射|不提供节点链接'
     [[ -n $__ha_c ]] || return 1
-    case $__ha_c in 1) printf -v "$1" lan ;; 2) printf -v "$1" both ;; 3) printf -v "$1" 'exit' ;; 4) printf -v "$1" map ;; esac
+    case $__ha_c in 1) printf -v "$1" both ;; 2) printf -v "$1" 'exit' ;; 3) printf -v "$1" lan ;; 4) printf -v "$1" map ;; esac
 }
+
+readonly HOME_NET_HINT=$'填写那台机器所在的网段。IP 是 192.168.9.10，就填 192.168.9.0/24。\n有二级路由时，填二级路由的网段，机器也要接在二级路由下面。\n每处住所的网段最好不同，和你平时所在的网络也不要相同。'
 
 add_home() {
     local n name nets access tag
     n=$(jq '(.homes // []) | length' "$DRAFT")
     if (( n >= HOME_MAX )); then TUI_MSG="最多添加 $HOME_MAX 台内网机器。"; return 0; fi
     n=$(jq '[(.homes // [])[].tag | ltrimstr("home") | tonumber] | (max // 0) + 1' "$DRAFT")
-    input_page --literal '添加内网机器' '第 1 步，共 3 步' '起一个好认的名称，例如 home-pc。'
+    input_page --literal '添加内网机器' '第 1 步' $'起一个好认的名称，例如 home-pc。\n有几处住所就添加几台，每处各有自己的配置和节点。'
     ask_home_name name '' || return 0
-    input_page '添加内网机器' '第 2 步，共 3 步' $'填写它所在的内网网段，只有这个范围能被访问。\n多数家用路由器是 192.168.1.0/24，可在那台机器上查看 IP。\n例如 IP 是 192.168.31.5，就填 192.168.31.0/24。'
-    ask_home_nets nets 192.168.1.0/24 || return 0
-    choose_home_access access lan || return 0
+    choose_home_access access '' || return 0
+    nets='[]'
+    if [[ $access == @(lan|both) ]]; then
+        input_page '添加内网机器' '第 3 步' "$HOME_NET_HINT"
+        ask_home_nets nets 192.168.1.0/24 || return 0
+    fi
     tag=home$n
-    st_filter --arg t "$tag" --arg n "$name" --argjson nets "$nets" --arg a "$access" --arg key "$(new_uuid)" --arg id "$(new_uuid)" '
+    st_filter --arg t "$tag" --arg n "$name" --argjson nets "$nets" --arg a "$access" --rawfile key <(printf '%s' "$(new_uuid)") --rawfile id <(printf '%s' "$(new_uuid)") '
         .homes = ((.homes // []) + [{tag:$t, name:$n, key:$key, access:$a, nets:$nets, maps:[]}])
         | .users += [{name:$t, id:$id, out:$t}]' || return 1
-    TUI_MSG="$(home_label "$tag")已加入草稿。需要端口映射请进入它继续添加。"
+    TUI_MSG=$(home_net_warning "$tag")
+    [[ -n $TUI_MSG ]] || TUI_MSG="$(home_label "$tag")已加入草稿。需要端口映射请进入它继续添加。"
 }
 
 hm_build() {
-    local maps
+    local maps maps_key=3
     ui_page "$(home_label "$HOME_TAG")" "$(home_get "$HOME_TAG" .name)"
     maps=$(home_get "$HOME_TAG" '.maps | length')
     tui_item 1 '名称' "$(home_get "$HOME_TAG" .name)" '' '只用来辨认。'
     tui_item 2 '访问方式' "$(home_access_label "$(home_get "$HOME_TAG" .access)")" '' '用节点链接访问时，能到达哪些地方。'
-    tui_item 3 '内网范围' "$(home_get "$HOME_TAG" '.nets | join("，")')" '' '只有这个范围内的地址能被访问。'
-    tui_item 4 '端口映射' "$(if (( maps )); then printf '%s 条' "$maps"; else printf '无'; fi)" '把 VPS 的端口转到内网服务' '不用客户端，直接访问 VPS 的端口就能到达。'
+    if home_uses_nets "$HOME_TAG"; then maps_key=4; tui_item 3 '内网范围' "$(home_get "$HOME_TAG" '.nets | join("，")')" '' '只有这个范围内的地址能被访问。'; fi
+    tui_item "$maps_key" '端口映射' "$(if (( maps )); then printf '%s 条' "$maps"; else printf '无'; fi)" '把 VPS 的端口转到内网服务' '不用客户端，直接访问 VPS 的端口就能到达。'
     ui_blank
     tui_item d '删除' '' '链接、映射和隧道一起删除'
     TUI_HELP_H=1
     TUI_FOOT='上下键 移动   回车 修改   Esc 返回'
 }
 HOME_TAG=''
+
+edit_home_nets() {
+    local nets cur
+    cur=$(home_get "$HOME_TAG" '.nets | join(",")')
+    input_page '内网范围' "$(home_label "$HOME_TAG")" "$HOME_NET_HINT"$'\n多个网段用逗号分开。'
+    ask_home_nets nets "${cur:-192.168.1.0/24}" && home_set "$HOME_TAG" .nets "$nets"
+}
 
 edit_home() {
     local sel=0 v
@@ -8116,9 +8432,13 @@ edit_home() {
         case ${TUI_IKEYS[$TUI_CUR]} in
             1) input_page --literal '名称' "$(home_label "$HOME_TAG")" ''
                 ! ask_home_name v "$(home_get "$HOME_TAG" .name)" || home_set "$HOME_TAG" .name "$(jq -cn --arg v "$v" '$v')" ;;
-            2) ! choose_home_access v "$(home_get "$HOME_TAG" .access)" || home_set "$HOME_TAG" .access "\"$v\"" ;;
-            3) input_page '内网范围' "$(home_label "$HOME_TAG")" '多个范围用逗号分开，尽量只填需要的。'
-                ! ask_home_nets v "$(home_get "$HOME_TAG" '.nets | join(",")')" || home_set "$HOME_TAG" .nets "$v" ;;
+            2) choose_home_access v "$(home_get "$HOME_TAG" .access)" || continue
+                if [[ $v == @(lan|both) && $(home_get "$HOME_TAG" '.nets | length') == 0 ]]; then edit_home_nets || continue; fi
+                home_set "$HOME_TAG" .access "\"$v\""
+                TUI_MSG=$(home_net_warning "$HOME_TAG") ;;
+            3) if ! home_uses_nets "$HOME_TAG"; then edit_home_maps; continue; fi
+                edit_home_nets || continue
+                TUI_MSG=$(home_net_warning "$HOME_TAG") ;;
             4) edit_home_maps ;;
             d) ask_no "删除$(home_label "$HOME_TAG")？应用后，那台机器将连不上来。" || continue
                 st_filter --arg t "$HOME_TAG" '.homes |= map(select(.tag != $t)) | .users |= map(select(.out != $t))'
@@ -8210,8 +8530,8 @@ action_reverse() {
         sel=$TUI_CUR
         [[ $TUI_KEY == ENTER ]] || exit "$RC_QUIET"
         tag=${HOME_TAGS[$TUI_CUR]}
-        option_page c 0 "$(home_label "$tag")" '内网机器只需要能上网，不用公网 IP，也不用改路由器。' \
-            'Linux 命令|整段复制到内网机器运行' '配置文件|Windows、macOS、路由器使用' '检测连接|看它有没有连上来'
+        option_page c 0 "$(home_label "$tag")" "$(home_usage "$tag")"$'\n内网机器只需要能上网，不用公网 IP，也不用改路由器。' \
+            'Linux 命令|整段复制到内网机器运行' '配置文件|Windows、macOS、路由器使用' '检测连接|看它有没有连上来' '使用说明|多处住所、互通和分流'
         case $c in
             1) show_home_linux "$tag" ;;
             2) show_home_config "$tag" ;;
@@ -8225,8 +8545,31 @@ action_reverse() {
                     ui_code '  journalctl -u xray@home -n 20'
                 fi
                 ui_pause ;;
+            4) show_home_guide ;;
         esac
     done
+}
+
+show_home_guide() {
+    ui_page '使用说明' '反向代理'
+    ui_group '多处住所'
+    ui_line "每处添加一台机器，最多 $HOME_MAX 处，各有自己的配置和节点。"
+    ui_line '各处网段要不同，例如 192.168.9.0/24 和 192.168.10.0/24。'
+    ui_blank
+    ui_group '二级路由'
+    ui_line '运行 Xray 的机器要接在二级路由下面，或就是二级路由。'
+    ui_line '接在上级路由时，进不了二级路由里面。'
+    ui_blank
+    ui_group '两处互通'
+    ui_line 'A 处的设备用 B 的节点访问 B，B 处用 A 的节点访问 A。'
+    ui_line '装在路由器上，那一处的所有设备就都能用。'
+    ui_blank
+    ui_group '客户端分流'
+    ui_line '让各处的网段走各自的内网节点，其余走普通节点。'
+    ui_line '并关闭客户端的「绕过局域网」，否则请求不会发到 VPS。'
+    ui_blank
+    ui_note '速度取决于那边宽带的上行，流量会经过 VPS。'
+    ui_pause
 }
 
 # Printed without indent, so that it can be selected as it is.
@@ -9989,6 +10332,9 @@ st_set() { st_filter --argjson v "$2" "$1 = \$v"; }
 
 st_sets() { st_filter --arg v "$2" "$1 = \$v"; }
 
+# Secrets go through a pipe, never as an argument that every local user can see.
+st_secret() { st_filter --rawfile v <(printf '%s' "$2") "$1 = \$v"; }
+
 load_state_draft() {
     DRAFT=$STAGE/draft.json
     cp -f -- "$STATE" "$DRAFT" || return 1
@@ -10032,6 +10378,17 @@ ss_core() {
 needs_xray() { ! needs_ss_rust; }
 
 needs_ss_rust() { [[ $(ss_core) == ss-rust ]]; }
+
+# Hysteria 2 and mappings that take UDP. Hysteria 2 itself is the only caller with "udp".
+udp_in_draft() {
+    local rc=0
+    [[ -n $DRAFT ]] || return 1
+    valid_port "$1" || return 2
+    jq -e --argjson p "$((10#$1))" --arg who "$2" '[(if $who != "udp" and (.scheme | endswith("hy2")) then .hy2.port else empty end),
+        ((.homes // [])[].maps[] | select(.net | contains("udp")) | .port)] | index($p) != null' "$DRAFT" >/dev/null 2>&1 || rc=$?
+    (( rc <= 1 )) && return "$rc"
+    return 2
+}
 
 port_in_draft() {
     local rc
@@ -10220,7 +10577,7 @@ finalize_identity() {
             st_set "$field" "$p"
         fi
     fi
-    if scheme_has_hy2 "$s"; then finalize_hy2 || return 1
+    if scheme_has_hy2 "$s"; then finalize_hy2 "$xray" || return 1
     elif self_site_on; then valid_domain "$(st .hy2.domain)" || { die '偷自己还没有填写有效的域名。'; return 1; }; fi
     if needs_enc_keys; then
         private=$(st .enc.server_key) || return 1
@@ -10369,6 +10726,7 @@ carry_users_from_state() {
         st_filter '.homes = [] | .users |= map(select(.out | startswith("home") | not))' || return 1
         note_add '这个方案不支持反向代理，内网机器的设置不会保留。'
     fi
+    hy2_adopt_passwords || return 1
     PORT_NOTE=''
     PREVIEW_NOTES=("${PREVIEW_NOTES[@]/确认安装后，将替换现有方案并生成新节点。/沿用现有的 UUID、密钥、落地和出口设置。}")
     if [[ $new == reality-hy2 && $old == reality-raw && $(jq -r '.reality.self // 0' "$STATE") != 1 ]]; then note_add 'REALITY 会改用你自己的域名，旧 REALITY 链接需要更新。'
@@ -13680,7 +14038,8 @@ remove_private_files() {
             # Older Debian/Ubuntu releases precreated these files even under systemd.
             for s in "${MANAGED_SERVICES[@]}"; do logs+=("$s.log"); done ;;
         "$NGINX_DIR")
-            [[ -L $NGINX_DIR ]] || rmdir -- "$NGINX_DIR/temp" 2>/dev/null || true
+            # Nginx makes its own folders below temp when it has to buffer a request.
+            if [[ -d $NGINX_DIR/temp && ! -L $NGINX_DIR && ! -L $NGINX_DIR/temp ]]; then rm -rf -- "$NGINX_DIR/temp" || return 1; fi
             files=(nginx.conf)
             logs=(error.log) ;;
         *) return 1 ;;
@@ -13815,10 +14174,15 @@ action_uninstall() {
     ui_rule
     pause_draft_lock || return 1
     ask_no '确定完整卸载？' || exit "$RC_QUIET"
-    local drop_cert=0
+    local drop_cert=0 cert_note=''
     if [[ -d $CERT_DIR && ! -L $CERT_DIR ]]; then
-        ui_note '同一域名每周只能申请 5 次证书。打算重装可保留证书。'
-        if ask_no '同时删除域名证书和私钥？'; then drop_cert=1; fi
+        if (( ASSUME_YES )); then drop_cert=$FORCE
+        else
+            ui_blank
+            ui_line '域名证书可以保留，重装同一域名时直接使用，不用重新申请。'
+            ui_note '同一域名每周最多申请 5 次，删掉后反复重装会用完次数。'
+            if ask_no '同时删除域名证书和私钥？选「否」保留。'; then drop_cert=1; fi
+        fi
     fi
     resume_draft_lock || return 1
     if [[ $(jq -r '.meta.created_user // 0' "$STATE" 2>/dev/null) == 1 ]]; then
@@ -13890,10 +14254,11 @@ action_uninstall() {
     if is_manager_launcher "$QUICK_BIN"; then rm -f -- "$QUICK_BIN" || return 1; fi
     tx_commit || return 1
     cert_timer_remove || ui_warn '证书续期任务未能删除，请检查 zxray-cert.timer。'
-    if (( drop_cert )); then rm -rf -- "$CERT_DIR" || ui_warn "证书目录未能删除：$CERT_DIR"
+    if (( drop_cert )); then
+        if rm -rf -- "$CERT_DIR"; then cert_note='域名证书和私钥已删除。'; else ui_warn "证书目录未能删除：$CERT_DIR"; fi
     elif [[ -d $CERT_DIR/live && ! -L $CERT_DIR ]]; then
         chown -R root:root "$CERT_DIR/live"
-        ui_note "域名证书保留在 $CERT_DIR，仅 root 可读。"
+        cert_note="域名证书保留在 $CERT_DIR，仅 root 可读。"$'\n''不再使用这个域名时，可以手动删除该目录。'
     fi
     release_uninstall_packages "$STAGE/state-old.json"
     if (( own_user )); then
@@ -13901,6 +14266,7 @@ action_uninstall() {
     fi
     jq -r '.meta.created_dirs // [] | .[]' "$STAGE/state-old.json" 2>/dev/null | remove_created_dirs
     ui_step_done
+    [[ -z $cert_note ]] || ui_note "$cert_note"
     cleanup_source_scripts
     if (( SOURCE_CLEANUP_LEFT )); then ui_warn '卸载完成；部分原始脚本保留，见上方路径。'
     elif (( ${#retained[@]} )); then ui_ok '卸载完成，其他进程使用的核心及相关文件已保留。'
@@ -14187,7 +14553,7 @@ action_self_update() {
 
 # Pages live in web/ of the repository. Add one by adding its name here and a file there.
 readonly WEB_REPO=https://raw.githubusercontent.com/WhiteMitty/xray-manager
-readonly WEB_BRANCHES='main hy2'
+readonly WEB_BRANCHES='main'
 readonly -a WEB_PAGES=(cat drive search)
 readonly WEB_MAX_FILE=20971520 WEB_MAX_TOTAL=52428800 WEB_MAX_COUNT=2000
 WEB_ERR='' WEB_STAMP='' WEB_SEED=''
@@ -14239,6 +14605,14 @@ choose_self_site() {
 
 web_page() { st '.site.page // "cat"'; }
 
+# Browsers need the port as soon as it is not 443.
+web_url() {
+    local port
+    port=$(st .reality.port)
+    printf 'https://%s' "$(st .hy2.domain)"
+    [[ $port == 443 ]] || printf ':%s' "$port"
+}
+
 web_live_dir() { printf '%s/%s' "$WEB_DIR" "$(web_page)"; }
 
 web_stage_dir() { printf '%s/web-%s' "$STAGE" "$1"; }
@@ -14268,7 +14642,9 @@ web_raw_url() {
 
 web_copy_folder() {
     local from=${1%/} to=$2 count bytes
+    from=${from:-/}
     [[ -f $from/index.html ]] || { WEB_ERR='文件夹里没有 index.html'; return 1; }
+    [[ ! -L $from/index.html ]] || { WEB_ERR='index.html 是链接，请换成文件本身'; return 1; }
     # Hidden files and links stay behind: the folder becomes public.
     count=$(cd "$from" && find . -mindepth 1 -name '.*' -prune -o -type f -printf x | wc -c) &&
         bytes=$(cd "$from" && find . -mindepth 1 -name '.*' -prune -o -type f -printf '%s\n' | awk '{s += $1} END {printf "%d", s}') ||
@@ -14293,15 +14669,15 @@ web_vary() {
         sum=$(printf '%s:%s' "$WEB_SEED" "$i" | sha256sum) || return 1
         printf '%s\n%s\n' "${opts[0]}" "${opts[$(( 16#${sum:0:7} % ${#opts[@]} ))]}" >> "$map"
     done < <(grep -E '^[[:space:]]*<!-- vary: .* -->[[:space:]]*$' "$file" || true)
-    [[ -s $map ]] || return 0
+    (( i )) || return 0
     # One pass from left to right, so that a stand-in is never replaced again.
-    LC_ALL=C awk 'NR == FNR {if (FNR % 2) from[++n]=$0; else to[n]=$0; next}
-        /^[ \t]*<!-- vary: .* -->[ \t]*$/ {next}
+    LC_ALL=C awk 'FILENAME == ARGV[1] {if (FNR % 2) from[++n]=$0; else to[n]=$0; next}
+        /^[ \t]*<!-- vary: .* -->[ \t\r]*$/ {next}
         {
             out=""
             while (1) {
                 best=0
-                for (i=1; i<=n; i++) {p=index($0, from[i]); if (p && (!best || p < best)) {best=p; k=i}}
+                for (i=1; i<=n; i++) {p=index($0, from[i]); if (p && (!best || p < best || (p == best && length(from[i]) > length(from[k])))) {best=p; k=i}}
                 if (!best) break
                 out=out substr($0, 1, best - 1) to[k]; $0=substr($0, best + length(from[k]))
             }
@@ -14350,18 +14726,33 @@ web_prepare() {
         if [[ -n $stamp && $(web_stamp_of "$dir") == "$stamp" ]]; then return 0; fi
         rm -rf -- "$dir" || return 1
     fi
-    if web_index_ok "$WEB_DIR/$page/index.html"; then
-        # Another page of the user's own took the place of this one, for example before going back.
-        if [[ $page == own && -n $stamp && $(web_stamp_of "$WEB_DIR/own") != "$stamp" ]]; then
-            if web_stage own "$source"; then web_remember
-            else ui_warn "没有找到原来的网页（$WEB_ERR），继续使用现有网页。"; fi
+    if ! web_index_ok "$WEB_DIR/$page/index.html"; then
+        if web_stage "$page" "$source"; then web_remember; return; fi
+    elif [[ $page != own ]]; then
+        # Settings made from scratch have no seed yet. Take over the one this page was made with.
+        if [[ -z $(st .site.seed) ]]; then
+            WEB_SEED=$(jq -r '.site.seed // ""' "$STATE" 2>/dev/null) || WEB_SEED=''
+            if [[ -n $WEB_SEED ]]; then WEB_STAMP=$(web_stamp_of "$WEB_DIR/$page") && web_remember || return 1; fi
         fi
         return 0
+    else
+        # Going back may find another page of the user's own in this place. Without a stamp nobody has read
+        # the source yet: it was just named on the command line or in a migration text.
+        if [[ -n $stamp && $(web_stamp_of "$WEB_DIR/own") == "$stamp" ]]; then return 0; fi
+        if web_stage own "$source"; then web_remember; return; fi
+        if [[ -n $stamp ]] || web_source_installed; then
+            ui_warn "没有找到原来的网页（$WEB_ERR），继续使用现有网页。"
+            WEB_STAMP=$(web_stamp_of "$WEB_DIR/own") && web_remember; return
+        fi
     fi
-    web_stage "$page" "$source" || {
-        die "伪装网页「$(web_page_label "$page")」不可用：$WEB_ERR。" '请在「伪装网页」换一个，或使用自己的 HTML。'; return 1;
-    }
-    web_remember
+    die "伪装网页「$(web_page_label "$page")」不可用：$WEB_ERR。" '请在「伪装网页」换一个，或使用自己的 HTML。'
+    return 1
+}
+
+# The page in use came from the same place as the chosen one.
+web_source_installed() {
+    [[ -f $WEB_DIR/own/index.html ]] &&
+        jq -e --arg s "$(st .site.source)" '.site.page == "own" and .site.source == $s' "$STATE" >/dev/null 2>&1
 }
 
 web_remember() { st_filter --arg h "$WEB_STAMP" --arg seed "$WEB_SEED" '.site += {stamp: $h, seed: $seed}'; }
@@ -14388,14 +14779,13 @@ nginx_http_ready() {
 }
 
 render_nginx_site() {
-    local domain live port version h2_listen='' h2_line='' alt='' target
-    domain=$(st .hy2.domain) port=$(st .reality.port)
+    local domain live version h2_listen='' h2_line='' alt=''
+    domain=$(st .hy2.domain)
     live=$(cert_live_dir "$domain")
     version=$(nginx_banner_version "$(LC_ALL=C timeout -k 2 5 nginx -v 2>&1)") || version=0
     if ver_ge "${version%%[-+~]*}" 1.25.1; then h2_line='        http2 on;'; else h2_listen=' http2'; fi
     # Tell browsers about HTTP/3, which Hysteria 2 answers with this same site.
     if scheme_has_hy2 "$(scheme)" && ! hy2_obfs_on; then alt="        add_header Alt-Svc 'h3=\":$(st .hy2.port)\"; ma=86400' always;"; fi
-    target=$domain; [[ $port == 443 ]] || target+=:$port
     cat <<EOT
 
 http {
@@ -14469,7 +14859,7 @@ EOT
         cat <<EOT
         server_name $domain;
         location ^~ /.well-known/acme-challenge/ { root $CERT_DIR/webroot; default_type text/plain; }
-        location / { return 301 https://$target\$request_uri; }
+        location / { return 301 $(web_url)\$request_uri; }
     }
 EOT
     fi
