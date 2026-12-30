@@ -1,0 +1,31 @@
+name: build
+
+on:
+  push:
+    branches: ['**']
+    paths: ['src/**', 'build.sh', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build
+        run: bash build.sh
+      - name: Check
+        run: shellcheck -S error xray-manager.sh
+      - name: Commit
+        run: |
+          git add xray-manager.sh
+          git diff --cached --quiet && exit 0
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Build xray-manager.sh'
+          git push
