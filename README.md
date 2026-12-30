@@ -28,10 +28,6 @@ wget -qO xray-manager.sh https://raw.githubusercontent.com/WhiteMitty/xray-manag
 - 如果机器有双栈，支持搭建基于 XHTTP 的双栈分离 Reality。
 - Reality 默认做了防偷，出口 IP 默认禁私网、邮局等网段、端口，可选择性禁止域名。
 
-## 说明
-
-自用脚本，交互诡异，功能有限，技术捉急，随缘更新，安全成谜。
-
 ## 许可证
 
 [MIT](LICENSE)
