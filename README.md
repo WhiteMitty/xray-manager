@@ -22,11 +22,6 @@ wget -qO xray-manager.sh https://raw.githubusercontent.com/WhiteMitty/xray-manag
 ```
 
 安装后输入 `zxray` 打开管理菜单，更新和卸载也在菜单中。
-## 特点
-
-- 复用端口多落地，可直接粘贴订阅进行服务端链式代理。
-- 如果机器有双栈，支持搭建基于 XHTTP 的双栈分离 Reality。
-- Reality 默认做了防偷，出口 IP 默认禁私网、邮局等网段、端口，可选择性禁止域名。
 
 ## 许可证
 
