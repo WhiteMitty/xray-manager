@@ -2,12 +2,12 @@
 
 Xray 一键安装与管理脚本，支持 REALITY、VLESS-ENC 和 Shadowsocks 2022，全程中文菜单操作。
 
-## 系统要求
+## 环境
 
 - Debian / Ubuntu（使用 systemd）
 - root 权限
 
-## 一键安装
+## 安装
 
 curl：
 
