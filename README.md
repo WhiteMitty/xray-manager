@@ -25,7 +25,7 @@ wget -qO xray-manager.sh https://raw.githubusercontent.com/WhiteMitty/xray-manag
 
 ## 说明
 
-自用脚本，交互诡异，功能有限，还在改进。
+自用脚本，交互诡异，功能有限，技术捉急，随缘更新，安全成谜。
 
 ## 许可证
 
