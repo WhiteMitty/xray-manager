@@ -1,4 +1,4 @@
-# Xray Manager
+# xray-manager
 
 Xray 一键安装与管理脚本，支持 REALITY、VLESS-ENC 和 Shadowsocks 2022，全程中文菜单操作。
 
