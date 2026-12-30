@@ -17,6 +17,7 @@ readonly MG_SPEC='基本|方案|.scheme|scheme|all
 基本|SS-Rust 版本|.core.ss|version|ss
 REALITY|端口|.reality.port|port|reality
 REALITY|SNI|.reality.sni|domain|reality
+REALITY|偷自己|.reality.self|bool|self
 REALITY|私钥|.reality.private_key|key:32|reality
 REALITY|公钥|.reality.public_key|key:32|reality
 REALITY|shortId|.reality.short_ids|list|reality
@@ -55,6 +56,9 @@ Hysteria 2|混淆密码|.hy2.obfs_password|secret|obfs
 Hysteria 2|拥塞控制|.hy2.cc|enum:auto=自动;bbr=固定 BBR;bbr-fast=BBR 激进|hy2
 Hysteria 2|伪装响应|.hy2.masq|enum:404=返回 404;site=伪装网页;proxy=转发网站|hy2only
 Hysteria 2|转发网址|.hy2.masq_url|secret|masqurl
+域名证书|域名|.hy2.domain|domain|self
+域名证书|证书验证|.hy2.verify|enum:http=HTTP;dns=Cloudflare API|self
+域名证书|CF Token|.hy2.cf_token|secret|selfdns
 伪装网页|网页|.site.page|enum:cat=猫咪网站;drive=网盘入口;search=搜索导航;own=自己的网页|web
 伪装网页|来源|.site.source|text|own
 出口限制|屏蔽域名|.egress.block_domains|list|all
@@ -95,15 +99,17 @@ mg_wanted() {
     s=$(scheme)
     case $1 in
         all) return 0 ;;
-        host) [[ $s != hy2 ]] && ! scheme_is_split "$s" ;;
+        host) ! scheme_is_split "$s" && [[ -n $(st .net.host) ]] ;;
         v4) [[ -n $(st .net.v4) ]] ;;
         v6) [[ -n $(st .net.v6) ]] ;;
-        v6link) [[ $s != hy2 ]] && ! scheme_is_split "$s" && can_attach_v6_link ;;
+        v6link) ! scheme_is_split "$s" && can_attach_v6_link ;;
         xray) needs_xray ;;
         ss) scheme_has_ss "$s" ;;
         reality) scheme_has_reality "$s" ;;
         borrow) scheme_has_reality "$s" && ! self_site_on ;;
         nginx) needs_nginx ;;
+        self) self_site_on && ! scheme_has_hy2 "$s" ;;
+        selfdns) self_site_on && ! scheme_has_hy2 "$s" && [[ -n $(st .hy2.cf_token) ]] ;;
         custom) scheme_has_reality "$s" && [[ $(st .reality.limit) == custom ]] ;;
         mldsa) scheme_has_reality "$s" && ! self_site_on && [[ -n $(st .reality.mldsa65_seed) ]] ;;
         xhttp) [[ $(scheme_transport "$s") == xhttp ]] ;;
@@ -356,8 +362,8 @@ mg_set_net() {
     elif [[ -n $o6 && $(ip_key "$h") == "$(ip_key "$o6")" ]]; then host=${v6:-$v4}; fi
     st_filter --arg h "$host" --arg a "$v4" --arg b "$v6" '.net += {host:$h, v4:$a, v6:$b, manual:0}' || return 1
     (( MG_MOVED )) || return 0
-    if [[ $(scheme) == hy2 ]]; then return 0
-    elif scheme_is_split "$(scheme)"; then note_add "本机 IP 与导出时不同：IPv4 ${v4:-无}，IPv6 ${v6:-无}。其余参数不变。"
+    if scheme_is_split "$(scheme)"; then note_add "本机 IP 与导出时不同：IPv4 ${v4:-无}，IPv6 ${v6:-无}。其余参数不变。"
+    elif [[ $host == "$(st .hy2.domain)" ]]; then return 0
     elif [[ $host == "$h" ]]; then note_add "本机 IP 与导出时不同，节点地址仍是 $h，请确认它指向本机。"
     else note_add "本机 IP 与导出时不同，节点地址改为 $host，其余参数不变。"; fi
 }
@@ -453,6 +459,7 @@ mg_build_draft() {
     if scheme_has_ss "$s"; then
         value=$(ss_key_bytes "$(st .ss.method)") && valid_ss_password "$(st .ss.password)" "$value" saved || { MG_ERR='[SS2022] 密码长度或格式不对'; return 1; }
     fi
+    if cert_on; then hy2_defaults || return 1; fi
     mg_set_users || return 1
     mg_set_homes || return 1
     mg_set_net || return 1
@@ -468,7 +475,7 @@ mg_selfcheck() {
     local text=$1 a b DRAFT=$STAGE/mg-check.json NET_V4='' NET_V6='' PORT_NOTE='' MODE=new
     local -a PREVIEW_NOTES=()
     mg_parse "$text" && mg_build_draft && render_nodes "$STAGE/mg-nodes.ndjson" || return 1
-    a=$(jq -r '.link' "$STAGE/mg-nodes.ndjson" | LC_ALL=C sort) && b=$(jq -r '.[].link' "$NODES_JSON" | LC_ALL=C sort) || return 1
+    a=$(jq -r '.link' "$STAGE/mg-nodes.ndjson" | LC_ALL=C sort) && b=$(jq -r '.link' "$STAGE/mg-source.json" | LC_ALL=C sort) || return 1
     [[ -n $a && $a == "$b" ]]
 }
 
@@ -477,7 +484,8 @@ mg_selfcheck() {
 mg_prepare_export() {
     require_state
     (( STATE_READY )) || return 1
-    node_list_json > "$STAGE/mg-source.json" || { die '节点清单缺失或损坏，请先在「修改配置」中重新应用。'; return 1; }
+    # Taken from the settings: a link list written by an older version may look different.
+    render_nodes "$STAGE/mg-source.json" || { die '无法读取节点设置，请先在「修改配置」中重新应用。'; return 1; }
     mg_write "$STAGE/migrate.txt" "$STAGE/mg-source.json" || return 1
     MG_CHECKED=0
     if mg_selfcheck "$STAGE/migrate.txt"; then MG_CHECKED=1; fi
@@ -542,7 +550,7 @@ mg_read_terminal() {
         if (( ! n )) && [[ $line == [qQ] || $line == $'\e'* ]]; then n=-1; break; fi
         printf '%s\n' "$line" >> "$out"
         [[ -z ${line//[[:space:]]/} ]] || n=$(( n + 1 ))
-        [[ $line != *校验码* || $line == '#'* ]] || done=1
+        mg_trim part "$line"; [[ $part != 校验码* ]] || done=1
         line='' idle=0
         if (( n % 10 == 0 || done )); then printf '\r\e[2K  已收到 %d 行' "$n" >&4; fi
         (( n < 5000 )) || break
@@ -573,7 +581,7 @@ mg_edit_import() {
     MODE=new
     [[ -z $CLI_CORE_TAG ]] || MG_VAL['基本/Xray 版本']=$CLI_CORE_TAG
     if ! mg_build_draft; then die "无法导入：${MG_ERR:-配置内容无效}。"; return 1; fi
-    if scheme_has_hy2 "$(scheme)"; then
+    if cert_on; then
         domain=$(st .hy2.domain)
         domain_check "$domain"
         case $DOMAIN_STATE in ok) ;; unknown) note_add "请确认 $domain 已解析到本机。" ;; *) note_add "$domain：$DOMAIN_NOTE。请先在 Cloudflare 改好记录。" ;; esac
@@ -617,7 +625,7 @@ mg_report() {
     now=$(mg_fingerprint "$NODES_JSON") || return 0
     if [[ $now != "$want" ]]; then ui_note '节点链接与导出时有差别，请以上面的新链接为准。'
     elif (( ! MG_MOVED )); then ui_ok '节点链接与导出时完全相同，客户端不用改。'
-    elif [[ $(scheme) == hy2 ]]; then ui_ok '节点链接与导出时完全相同，域名解析生效后即可使用。'
+    elif ! ip_key "$(node_host)" >/dev/null; then ui_ok '节点链接与导出时完全相同，域名解析生效后即可使用。'
     else ui_ok '节点参数与导出时相同，只有服务器 IP 变了。客户端改地址或重新导入即可。'; fi
 }
 

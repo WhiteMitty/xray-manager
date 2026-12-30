@@ -225,3 +225,23 @@ update_check_bg() {
     UPDATE_BG_PID=$!
     (( monitor )) || set +m
 }
+
+# Replace the installed manager with the current one on GitHub. Nodes and services stay untouched.
+action_self_update() {
+    local new=$STAGE/manager-new.sh cur_v new_v
+    require_state
+    (( STATE_READY )) || return 0
+    ui_blank
+    ui_line '正在从 GitHub 下载…'
+    fetch "$WEB_REPO/main/xray-manager.sh" "$new" || return 1
+    cur_v=$(script_version_of "$SELF_SCRIPT_PATH") || { die "无法确认已安装的脚本：$SELF_SCRIPT_PATH"; return 1; }
+    # The last line starts the program. Without it the download is not complete.
+    new_v=$(script_version_of "$new") && bash -n "$new" 2>>"$STEP_LOG" && [[ $(tail -n 1 -- "$new") == *'main "$@"; fi' ]] ||
+        { die '下载的脚本不完整，现有脚本没有变化。'; return 1; }
+    if [[ $(sha256sum < "$new") == "$(sha256sum < "$SELF_SCRIPT_PATH")" ]]; then ui_ok '脚本已是最新。'; return 0; fi
+    ver_ge "$new_v" "$cur_v" || { die "GitHub 上的版本更旧（v$new_v），没有更新。"; return 1; }
+    atomic_install "$new" "$SELF_SCRIPT_PATH" 700 || return 1
+    ui_ok "脚本已更新${new_v:+（v$new_v）}，节点和服务没有变化。"
+    ui_note '新增的设置在「修改配置」中应用后才会生效。'
+    exit "$RC_RELOAD"
+}

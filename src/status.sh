@@ -74,7 +74,7 @@ status_build() {
         fi
         ui_kv "${proto^^} $port" "$v" "$label"
     done <<< "$rows"
-    if scheme_has_hy2 "$(scheme)"; then cert_status; fi
+    if cert_on; then cert_status; fi
     if mldsa_on; then
         ui_blank
         ui_group 'ML-DSA-65'
@@ -88,8 +88,70 @@ status_build() {
     fi
     ui_blank
     tui_item 1 '最近日志' '' '每项服务最多 50 条'
-    TUI_FOOT='回车 查看日志   Esc 返回'
-    TUI_FOOT_PLAIN='1 查看日志   回车 返回'
+    tui_item 2 '检查问题' '' '连不上时先看这里，只检查不修改'
+    TUI_FOOT='上下键 移动   回车 选择   Esc 返回'
+    TUI_FOOT_PLAIN='1 查看日志   2 检查问题   回车 返回'
+}
+
+ck_row() {
+    local color=$C_GREEN
+    case $1 in warn) color=$C_YELLOW ;; bad) color=$C_RED ;; esac
+    ui_kv "$2" "$color$3$C_RESET" "${4:-}"
+}
+
+# Seconds this clock is off, by the time a large site sends along.
+clock_offset() {
+    local host date now
+    for host in www.cloudflare.com www.microsoft.com; do
+        date=$(curl -q -sI --proto '=https' --connect-timeout 4 --max-time 8 "https://$host/" 2>/dev/null | tr -d '\r' | awk 'tolower($1) == "date:" {sub(/^[^ ]* /, ""); print; exit}')
+        [[ -n $date ]] && date=$(date -d "$date" +%s 2>/dev/null) && now=$(date +%s) || continue
+        printf '%d' $(( now > date ? now - date : date - now ))
+        return 0
+    done
+    return 1
+}
+
+# Look for the usual reasons why a client cannot connect. Changes nothing.
+show_checks() {
+    local v host tag free
+    ui_page '检查问题' "$(scheme_label "$(scheme)")"
+    ui_line '正在检查，约需几秒…'
+    ui_blank
+    detect_public_ips
+    for tag in 4 6; do
+        v=NET_V$tag; v=${!v}; host=$(st ".net.v$tag")
+        if [[ -z $host ]]; then continue
+        elif [[ -z $v ]]; then ck_row warn "IPv$tag" '没有查到' "链接里是 $host"
+        elif [[ $(ip_key "$v") == "$(ip_key "$host")" ]]; then ck_row ok "IPv$tag" '与链接一致' "$v"
+        else ck_row bad "IPv$tag" '已经变了' "现在是 $v，请在「修改配置」重新应用"; fi
+    done
+    if v=$(clock_offset); then
+        if (( v <= 20 )); then ck_row ok '系统时间' '准确'
+        else ck_row bad '系统时间' "相差 $v 秒" '会导致 SS2022 和证书验证失败，请开启时间同步'; fi
+    else ck_row warn '系统时间' '无法核对'; fi
+    if cert_on; then
+        domain_check "$(st .hy2.domain)"
+        case $DOMAIN_STATE in
+            ok) ck_row ok '域名解析' '正确' "$(st .hy2.domain)" ;;
+            unknown) ck_row warn '域名解析' '无法查询' "$(st .hy2.domain)" ;;
+            *) ck_row bad '域名解析' "$DOMAIN_NOTE" "$(st .hy2.domain)" ;;
+        esac
+        ui_kv '域名证书' "$(cert_summary)"
+    fi
+    if free=$(df -Pk -- "$DATA_DIR" 2>/dev/null | awk 'NR == 2 {print int($4 / 1024)}') && [[ -n $free ]]; then
+        if (( free >= 200 )); then ck_row ok '磁盘空间' '够用' "剩余 $free MB"
+        else ck_row bad '磁盘空间' '快满了' "剩余 $free MB"; fi
+    fi
+    for tag in $(jq -r '(.homes // [])[].tag' "$DRAFT"); do
+        if home_probe "$tag"; then ck_row ok "$(home_label "$tag")" '已连接' "$(home_get "$tag" .name)"
+        else ck_row bad "$(home_label "$tag")" '没有连上' "$(home_get "$tag" .name)"; fi
+    done
+    ui_blank
+    ui_group '都正常还是连不上'
+    ui_note "云安全组须放行：$(fw_wanted | awk '{printf "%s%s", (NR > 1 ? "、" : ""), $0}')"
+    if scheme_has_reality "$(scheme)"; then ui_note 'REALITY：客户端核心太旧会被拒绝，请先更新客户端。'; fi
+    if scheme_has_hy2 "$(scheme)"; then ui_note 'hy2：有的机房或运营商会丢弃 UDP 443，可换一个端口再试。'; fi
+    ui_pause
 }
 
 LOG_SOURCES=() LOG_SERVICE='' LOG_RAW='' LOG_AUTO=1 LOG_FOLLOW=1
@@ -303,7 +365,7 @@ action_status() {
         tui_menu status_build "$sel" ''
         sel=$TUI_CUR
         [[ $TUI_KEY == ENTER ]] || exit "$RC_QUIET"
-        logs_menu
+        if [[ ${TUI_IKEYS[$TUI_CUR]} == 2 ]]; then show_checks; else logs_menu; fi
     done
 }
 

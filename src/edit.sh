@@ -46,10 +46,12 @@ preview_items() {
     local s=${1:-$(scheme)}
     printf '%s\n' port
     if [[ $s == reality-hy2 ]]; then printf '%s\n' domain site
-    elif scheme_has_reality "$s"; then printf '%s\n' sni; fi
+    elif scheme_has_reality "$s"; then
+        printf '%s\n' sni
+        if self_site_on; then printf '%s\n' domain site; fi
+    fi
     if [[ $s == hy2 ]]; then printf '%s\n' domain; fi
-    [[ $s == hy2 ]] || printf '%s\n' addr
-    printf '%s\n' name
+    printf '%s\n' addr name
     case $s in dual|triple|enc-split) ;; *) printf '%s\n' landings ;; esac
     if reverse_supported "$s"; then printf '%s\n' reverse; fi
     case $s in
@@ -59,7 +61,7 @@ preview_items() {
     if scheme_has_hy2 "$s"; then printf '%s\n' hy2; fi
     if scheme_has_ss "$s"; then printf '%s\n' ssm; fi
     if scheme_has_enc_inbound "$s"; then printf '%s\n' encp; fi
-    if [[ $s == reality-hy2 ]]; then printf '%s\n' conn
+    if self_site_on; then printf '%s\n' conn
     elif scheme_has_reality "$s"; then
         printf '%s\n' guard
         if [[ $(st .reality.guard) == nginx ]]; then printf '%s\n' conn; fi
@@ -96,7 +98,8 @@ item_help() {
     case $1 in
         port) printf '%s' '修改端口后，请同步更新客户端。' ;;
         sni)
-            if site_flagged "$(st .reality.sni)"; then
+            if self_site_on; then printf '%s\n%s' '没有通过认证的连接会看到你自己的网站。' '也可以改为借用其他站点。'
+            elif site_flagged "$(st .reality.sni)"; then
                 printf '%s' 'Xray 提示：含 apple、icloud、microsoft，或以 .cn、.ru、.ir 结尾的站点，更容易让服务器 IP 被封。'
             else printf '%s' '未通过认证且 SNI 匹配的连接会转给此站。应用后请更新客户端 SNI。'; fi ;;
         addr) printf '%s' '分享链接使用的公网 IP 或域名。' ;;
@@ -144,12 +147,13 @@ item_value() {
             elif (( SNI_BEST_MS > 0 )); then v+=$'\t'"自动测速 $SNI_BEST_MS ms"
             else v+=$'\t自动挑选'; fi
             if site_flagged "${v%%$'\t'*}"; then v+='，Xray 不推荐'; fi
+            if self_site_on; then v="偷自己"$'\t'"用自己的域名和网页"; fi
             printf '%s' "$v" ;;
         addr)
             if scheme_is_split "$s"; then
                 printf 'IPv4 %s\nIPv6 %s' "$(st .net.v4 | grep . || printf '未填写')" "$(st .net.v6 | grep . || printf '未填写')"
             else
-                v=$(st .net.host)
+                v=$(node_host)
                 if [[ -z $v ]]; then printf '%s' "未填写"$'\t''安装前需要先填好'; return 0; fi
                 if [[ $v == "$(st .net.v4)" ]] && v6_links_on; then v+=$'\t另附 IPv6 链接'; fi
                 printf '%s' "$v"
@@ -292,8 +296,8 @@ read_item_fingerprints() {
     (( $# )) || return 0
     for key in "$@"; do
         case $key in
-            port) f='[.reality.port, .hy2.port, .ss.port, .enc.port, [.users[] | .port // 0 | select(. > 0)]]' ;;
-            sni) f='[.reality.sni, (.reality.sni_auto // 0)]' ;;
+            port) f='[.reality.port, (if .scheme | endswith("hy2") then .hy2.port else null end), .ss.port, .enc.port, [.users[] | .port // 0 | select(. > 0)]]' ;;
+            sni) f='[.reality.sni, (.reality.sni_auto // 0), (.reality.self // 0)]' ;;
             addr) f='[.net.host, .net.v4, .net.v6, (.net.v6_link // 1)]' ;;
             name) f='[.name]' ;;
             landings) f='[.landings, [.users[] | select(.out | startswith("landing")) | {name, out}]]' ;;
@@ -301,7 +305,7 @@ read_item_fingerprints() {
             xhttp) f='[.xhttp, (if .xhttp.enc == 1 then (.enc | del(.port, .server_key)) else null end)]' ;;
             split) f='[.xhttp]' ;;
             domain) f='[.hy2.domain, .hy2.verify, .hy2.cf_token]' ;;
-            site) f='[.site]' ;;
+            site) f='[.site.page // "cat", .site.source // "", .site.stamp // ""]' ;;
             hy2) f='[.hy2 | del(.port, .domain, .verify, .cf_token)?]' ;;
             ssm) f='[.ss.method, .ss.password, [.users[] | select((.port // 0) > 0) | .id]]' ;;
             encp) f='[.enc | del(.port, .server_key)]' ;;
@@ -393,7 +397,7 @@ pv_build() {
 preview_ready() {
     local s
     s=$(scheme)
-    if [[ $s != reality-hy2 ]] && scheme_has_reality "$s" && [[ -z $(st .reality.sni) ]]; then
+    if scheme_has_reality "$s" && ! self_site_on && [[ -z $(st .reality.sni) ]]; then
         ui_warn '还没有选择伪装站点。'
         ui_pause
         edit_sni
@@ -405,7 +409,7 @@ preview_ready() {
         edit_addr
         return 1
     fi
-    if scheme_has_hy2 "$s"; then
+    if cert_on; then
         if [[ -z $(st .hy2.domain) ]]; then
             ui_warn '还没有填写域名。'
             ui_pause
@@ -587,6 +591,7 @@ ask_port() {
         if ! valid_port "$__ap_p"; then ui_warn '端口需在 1-65535 之间。'; continue; fi
         __ap_p=$(( 10#$__ap_p ))
         [[ $__ap_p != "$__ap_cur" ]] || { printf -v "$3" '%s' "$__ap_cur"; return 0; }
+        if [[ $__ap_p == 80 && $__ap_proto != udp ]] && cert_needs_port80; then ui_warn 'TCP 80 要留给证书验证。'; continue; fi
         # Only Hysteria 2 listens on UDP alone. It may share a number with a TCP inbound.
         __ap_rc=1; [[ $__ap_proto == udp ]] || { __ap_rc=0; port_in_draft "$__ap_p" || __ap_rc=$?; }
         case $__ap_rc in
@@ -672,12 +677,13 @@ edit_addr() {
         fi
         return 0
     fi
-    host=$(st .net.host)
+    host=$(node_host)
     v4=$NET_V4; v6=$NET_V6
     if [[ -z $v4 ]]; then v4=$(st .net.v4) || return 1; fi
     if [[ -z $v6 ]]; then v6=$(st .net.v6) || return 1; fi
     if valid_ipv4 "$v4" && ! unusable_endpoint_ip "$v4"; then opts+=("IPv4|$v4"); vals+=("$v4"); fi
     if valid_ipv6 "$v6" && ! unusable_endpoint_ip "$v6"; then opts+=("IPv6|$v6"); vals+=("$v6"); fi
+    if cert_on && v=$(st .hy2.domain) && [[ -n $v ]]; then opts+=("域名|$v"); vals+=("$v"); fi
     for i in "${!vals[@]}"; do [[ ${vals[$i]} != "$host" ]] || cur=$(( i + 1 )); done
     if (( cur == 0 )) && [[ -n $host ]]; then opts+=("自定义|$host"); vals+=("$host"); cur=${#vals[@]}; fi
     opts+=('输入新地址|域名或 IP')

@@ -5,7 +5,7 @@ readonly WEB_REPO=https://raw.githubusercontent.com/WhiteMitty/xray-manager
 readonly WEB_BRANCHES='main hy2'
 readonly -a WEB_PAGES=(cat drive search)
 readonly WEB_MAX_FILE=20971520 WEB_MAX_TOTAL=52428800 WEB_MAX_COUNT=2000
-WEB_ERR='' WEB_STAMP=''
+WEB_ERR='' WEB_STAMP='' WEB_SEED=''
 
 web_page_label() {
     case $1 in
@@ -19,7 +19,17 @@ web_page_label() {
 
 # REALITY and Hysteria 2 share port 443 and the domain. TCP and UDP must then show one and the
 # same website, so REALITY borrows the handshake of the site on this machine, not a stranger's.
-self_site_on() { [[ $(scheme) == reality-hy2 ]]; }
+# Alone, REALITY can do the same by choice.
+self_site_allowed() { in_list "$1" reality-raw reality-xhttp triple; }
+
+self_site_on() {
+    local s
+    s=$(scheme)
+    [[ $s == reality-hy2 ]] || { self_site_allowed "$s" && [[ $(st .reality.self) == 1 ]]; }
+}
+
+# A domain with a certificate is in use.
+cert_on() { scheme_has_hy2 "$(scheme)" || self_site_on; }
 
 web_on() { self_site_on || { [[ $(scheme) == hy2 && $(st .hy2.masq) == site ]]; }; }
 
@@ -30,6 +40,16 @@ sync_self_site() {
     self_site_on || return 0
     st_filter '.reality += {sni: (.hy2.domain // ""), sni_auto: 0, guard: "nginx", limit: "off", mldsa65: 0}
         | .meta.selinux_note = 0 | .site = (.site // {page: "cat", source: "", stamp: ""})'
+}
+
+# Turn on what REALITY needs to show this machine's own website. Asks for a domain if there is none.
+choose_self_site() {
+    hy2_defaults || return 1
+    if [[ -z $(st .hy2.domain) ]]; then ask_domain || return 0
+    elif [[ $DOMAIN_CHECKED != "$(st .hy2.domain)" ]]; then domain_check "$(st .hy2.domain)"; fi
+    st_set .reality.self 1 && sync_self_site || return 1
+    SNI_BEST_MS=0
+    TUI_MSG='已改为偷自己。证书和网页可在下面两项中调整。'
 }
 
 web_page() { st '.site.page // "cat"'; }
@@ -73,15 +93,47 @@ web_copy_folder() {
         { WEB_ERR='复制文件夹失败'; return 1; }
 }
 
+# The templates are public, so an unchanged copy would mark every machine that uses one.
+# A line such as <!-- vary: this | or this | or that --> lists stand-ins for its first text.
+# Each machine draws its own with a secret seed, and gets the same page again after an update.
+web_vary() {
+    local file=$1 map=$STAGE/web-vary.txt line sum i=0 sep=' | ' nl=$'\n'
+    local -a opts=()
+    : > "$map"
+    while IFS= read -r line; do
+        line=${line#*'<!-- vary: '}; line=${line%% -->*}
+        mapfile -t opts <<< "${line//"$sep"/$nl}"
+        i=$(( i + 1 ))
+        (( ${#opts[@]} > 1 )) && [[ -n ${opts[0]} ]] || continue
+        sum=$(printf '%s:%s' "$WEB_SEED" "$i" | sha256sum) || return 1
+        printf '%s\n%s\n' "${opts[0]}" "${opts[$(( 16#${sum:0:7} % ${#opts[@]} ))]}" >> "$map"
+    done < <(grep -E '^[[:space:]]*<!-- vary: .* -->[[:space:]]*$' "$file" || true)
+    [[ -s $map ]] || return 0
+    # One pass from left to right, so that a stand-in is never replaced again.
+    LC_ALL=C awk 'NR == FNR {if (FNR % 2) from[++n]=$0; else to[n]=$0; next}
+        /^[ \t]*<!-- vary: .* -->[ \t]*$/ {next}
+        {
+            out=""
+            while (1) {
+                best=0
+                for (i=1; i<=n; i++) {p=index($0, from[i]); if (p && (!best || p < best)) {best=p; k=i}}
+                if (!best) break
+                out=out substr($0, 1, best - 1) to[k]; $0=substr($0, best + length(from[k]))
+            }
+            print out $0
+        }' "$map" "$file" > "$file.new" && mv -f -- "$file.new" "$file"
+}
+
 # Put a page into the staging directory. The files in use stay as they are until the change is applied.
 web_stage() {
     local page=$1 source=$2 dir branch url got=0
-    WEB_ERR='' WEB_STAMP=''
+    WEB_ERR='' WEB_STAMP='' WEB_SEED=$(st .site.seed)
+    [[ -n $WEB_SEED ]] || WEB_SEED=$(rand_hex 16) || return 1
     dir=$(web_stage_dir "$page")
     rm -rf -- "$dir" && mkdir -m 700 -- "$dir" || { WEB_ERR='无法创建临时目录'; return 1; }
     if [[ $page != own ]]; then
         for branch in $WEB_BRANCHES; do
-            if web_download "$WEB_REPO/$branch/web/$page.html" "$dir/index.html"; then got=1; break; fi
+            if web_download "$WEB_REPO/$branch/web/$page.html" "$dir/index.html" && web_vary "$dir/index.html"; then got=1; break; fi
         done
         (( got )) || WEB_ERR="没有从 GitHub 下载到 web/$page.html"
     elif [[ $source == https://* ]]; then
@@ -116,7 +168,7 @@ web_prepare() {
     if web_index_ok "$WEB_DIR/$page/index.html"; then
         # Another page of the user's own took the place of this one, for example before going back.
         if [[ $page == own && -n $stamp && $(web_stamp_of "$WEB_DIR/own") != "$stamp" ]]; then
-            if web_stage own "$source"; then st_sets .site.stamp "$WEB_STAMP"
+            if web_stage own "$source"; then web_remember
             else ui_warn "没有找到原来的网页（$WEB_ERR），继续使用现有网页。"; fi
         fi
         return 0
@@ -124,8 +176,10 @@ web_prepare() {
     web_stage "$page" "$source" || {
         die "伪装网页「$(web_page_label "$page")」不可用：$WEB_ERR。" '请在「伪装网页」换一个，或使用自己的 HTML。'; return 1;
     }
-    st_sets .site.stamp "$WEB_STAMP"
+    web_remember
 }
+
+web_remember() { st_filter --arg h "$WEB_STAMP" --arg seed "$WEB_SEED" '.site += {stamp: $h, seed: $seed}'; }
 
 # Swap in one directory, so that a visitor never meets half a site.
 web_publish() {
@@ -155,7 +209,7 @@ render_nginx_site() {
     version=$(nginx_banner_version "$(LC_ALL=C timeout -k 2 5 nginx -v 2>&1)") || version=0
     if ver_ge "${version%%[-+~]*}" 1.25.1; then h2_line='        http2 on;'; else h2_listen=' http2'; fi
     # Tell browsers about HTTP/3, which Hysteria 2 answers with this same site.
-    if ! hy2_obfs_on; then alt="        add_header Alt-Svc 'h3=\":$(st .hy2.port)\"; ma=86400' always;"; fi
+    if scheme_has_hy2 "$(scheme)" && ! hy2_obfs_on; then alt="        add_header Alt-Svc 'h3=\":$(st .hy2.port)\"; ma=86400' always;"; fi
     target=$domain; [[ $port == 443 ]] || target+=:$port
     cat <<EOT
 
@@ -278,7 +332,7 @@ ask_own_page() {
         if ! valid_text_value "$v" || [[ $v != /* && $v != https://* ]]; then ui_warn '请填写 / 开头的完整路径，或 https:// 网址。'; continue; fi
         ui_line '正在读取…'
         if web_stage own "$v"; then
-            st_filter --arg s "$v" --arg h "$WEB_STAMP" '.site = {page: "own", source: $s, stamp: $h}'; return
+            st_filter --arg s "$v" '.site += {page: "own", source: $s}' && web_remember; return
         fi
         ui_warn "$WEB_ERR。"
     done
@@ -289,7 +343,8 @@ edit_site() {
     local -a opts=()
     index_of cur "$(web_page)" "${WEB_PAGES[@]}" own
     hint=$'直接打开域名的人会看到这个网页。'
-    if self_site_on; then hint=$'REALITY 与 hy2 共用 443 时，TCP 和 UDP 须是同一个网站，\n所以 REALITY 固定用你自己的域名和网页（偷自己）。'; fi
+    if self_site_on && ! scheme_has_hy2 "$(scheme)"; then hint+=$'\n没有通过 REALITY 认证的连接也会看到它。'
+    elif self_site_on; then hint=$'REALITY 与 hy2 共用 443 时，TCP 和 UDP 须是同一个网站，\n所以 REALITY 固定用你自己的域名和网页（偷自己）。'; fi
     for page in "${WEB_PAGES[@]}"; do opts+=("$(web_page_label "$page")|web/$page.html"); done
     option_page c "$cur" '伪装网页' "$hint" "${opts[@]}" '自己的网页|文件、文件夹或网址'
     [[ -n $c ]] || return 0
@@ -298,7 +353,7 @@ edit_site() {
     [[ $c != "$cur" || -z $(st .site.stamp) ]] || return 0
     ui_line '正在下载…'
     if web_stage "$page" ''; then
-        st_filter --arg p "$page" --arg h "$WEB_STAMP" '.site = {page: $p, source: "", stamp: $h}'
+        st_filter --arg p "$page" '.site += {page: $p, source: ""}' && web_remember
     else
         ui_warn "$WEB_ERR。"
         ui_note '请先把网页传到 GitHub 的 web 文件夹，或选「自己的网页」。'
@@ -317,7 +372,7 @@ action_web_update() {
     web_stage "$page" "$source" || { die "网页更新失败：$WEB_ERR。现有网页没有变化。"; return 1; }
     if [[ -f $WEB_DIR/$page/index.html && $(web_stamp_of "$WEB_DIR/$page") == "$WEB_STAMP" ]]; then ui_ok '网页已是最新。'; return 0; fi
     web_publish "$page" || return 1
-    # Only the stamp changes in the saved settings.
-    jq --arg h "$WEB_STAMP" '.site.stamp = $h' "$STATE" > "$STAGE/state-web.json" && atomic_install "$STAGE/state-web.json" "$STATE" 600 || return 1
+    # Only the stamp and the seed change in the saved settings.
+    jq --arg h "$WEB_STAMP" --arg seed "$WEB_SEED" '.site += {stamp: $h, seed: $seed}' "$STATE" > "$STAGE/state-web.json" && atomic_install "$STAGE/state-web.json" "$STATE" 600 || return 1
     ui_ok '网页已更新，不用重启服务。'
 }

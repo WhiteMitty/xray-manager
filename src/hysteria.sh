@@ -1,8 +1,9 @@
 # Hysteria 2 on the Xray core.
 
+# The domain and its certificate are kept here too when only REALITY uses them.
 hy2_defaults() {
-    st_filter '.hy2 = {port: 443, domain: "", verify: "http", cf_token: "", obfs: 0, obfs_password: "",
-        masq: "404", masq_url: "", cc: "auto"} | .site = {page: "cat", source: "", stamp: ""}' && sync_self_site
+    st_filter '.hy2 = ({port: 443, domain: "", verify: "http", cf_token: "", obfs: 0, obfs_password: "",
+        masq: "404", masq_url: "", cc: "auto"} + (.hy2 // {})) | .site = ({page: "cat", source: "", stamp: ""} + (.site // {}))' && sync_self_site
 }
 
 hy2_obfs_on() { [[ $(st .hy2.obfs) == 1 ]]; }

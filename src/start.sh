@@ -21,9 +21,11 @@ Xray Manager v$SCRIPT_VERSION
                        reality-raw  reality-xhttp  reality-split
                        hy2  reality-hy2  ss  enc  dual  triple  enc-split
   --domain 域名        hy2 使用的域名，须已解析到本机且为「仅 DNS」
+                       用于 reality-raw、reality-xhttp、triple 时，
+                       REALITY 改为偷自己，不再借用其他站点
                        配合 --yes 使用。设置环境变量 CF_Token 时
                        改用 Cloudflare API 验证，不占用 80 端口
-  --page 网页          域名上显示的伪装网页，用于 hy2 和 reality-hy2
+  --page 网页          域名上显示的伪装网页，需与 --domain 同用
                        cat、drive、search（默认 cat），或自己的 HTML：
                        /root/index.html、含 index.html 的文件夹、https:// 网址
   --core-version 版本  选择 Xray 版本，可省略 --install
@@ -33,7 +35,7 @@ Xray Manager v$SCRIPT_VERSION
                        只选用证书链够长的伪装站点，方案须包含 REALITY
   --update             更新当前方案使用的组件，保留配置
   --update-cores       同 --update（旧命令）
-  --renew-cert         检查 hy2 的域名证书，快到期时续期（由定时任务运行）
+  --renew-cert         检查域名证书，快到期时续期（由定时任务运行）
   --export             输出迁移文本（含私钥和密码），重装后可重建相同节点
   --import 文件        读取迁移文本并重建节点。加 --yes 时跳过预览
   --nodes              查看分享链接。加 --yes 或重定向输出时列出全部链接
@@ -121,9 +123,16 @@ parse_args() {
             if [ "$ASSUME_YES" = 1 ] && [ -z "$CLI_DOMAIN" ]; then
                 printf '%s\n' '这个方案需要域名，请加上 --domain 你的域名。' >&2; return 1
             fi ;;
+        ''|reality-raw|reality-xhttp|triple)
+            if [ -n "$CLI_DOMAIN$CLI_PAGE" ] && { [ "$ACTION" != install ] || [ "$ASSUME_YES" != 1 ] || [ -z "$CLI_DOMAIN" ]; }; then
+                printf '%s\n' '--domain 和 --page 须与 --install、--yes 同用，且不能缺少 --domain。' >&2; return 1
+            fi
+            if [ -n "$CLI_DOMAIN" ] && [ "$CLI_MLDSA" = 1 ]; then
+                printf '%s\n' '--mldsa65 不能与 --domain 同用：偷自己的证书放不下这个签名。' >&2; return 1
+            fi ;;
         *)
             if [ -n "$CLI_DOMAIN$CLI_PAGE" ]; then
-                printf '%s\n' '--domain 和 --page 须与 --scheme hy2 或 reality-hy2 同用。' >&2; return 1
+                printf '%s\n' '--domain 和 --page 不能用于这个方案。' >&2; return 1
             fi ;;
     esac
     if [ "$CLI_MLDSA" = 1 ]; then
@@ -182,7 +191,7 @@ readonly STATE_SCHEMA=5
 readonly DEFAULT_BLOCK_DOMAIN=ping0.cc
 readonly SERVICE_USER="zxray"
 readonly MANAGED_TAG="# Managed by Xray Manager"
-readonly RC_QUIET=10
+readonly RC_QUIET=10 RC_RELOAD=21
 # REALITY pads its reply to the size of the site's. With the ML-DSA-65 signature its
 # certificate needs 3509 bytes; behind a site that sends less, no client can connect.
 # Xray documents the limit as a certificate chain of more than 3500 bytes.

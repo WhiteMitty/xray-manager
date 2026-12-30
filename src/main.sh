@@ -66,6 +66,7 @@ run_top() {
 
 after_action() {
     if (( $1 == 20 )); then exit 0; fi
+    if (( $1 == RC_RELOAD )); then on_main_exit; exec bash "$SELF_SCRIPT_PATH"; fi
     return 0
 }
 

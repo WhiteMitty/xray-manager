@@ -249,7 +249,8 @@ finalize_identity() {
             st_set "$field" "$p"
         fi
     fi
-    if scheme_has_hy2 "$s"; then finalize_hy2 || return 1; fi
+    if scheme_has_hy2 "$s"; then finalize_hy2 || return 1
+    elif self_site_on; then valid_domain "$(st .hy2.domain)" || { die '偷自己还没有填写有效的域名。'; return 1; }; fi
     if needs_enc_keys; then
         private=$(st .enc.server_key) || return 1
         public=$(st .enc.client_key) || return 1
@@ -384,17 +385,23 @@ carry_users_from_state() {
         --argjson hy2 "$(scheme_has_hy2 "$new" && scheme_has_hy2 "$old" && echo true || echo false)" '$o[0] as $s
         | .users = $s.users | .landings = $s.landings | .homes = ($s.homes // []) | .outbound = $s.outbound | .bbr = $s.bbr | .core = $s.core
         | .egress = ($s.egress // .egress)
-        | if $s.net.manual == 1 then .net = $s.net else .net.host = (if .net.host == "" or $s.net.host == "" then .net.host else $s.net.host end) end
-        | if $reality then .reality = $s.reality else . end | if $hy2 then .hy2 = $s.hy2 | .site = ($s.site // .site) else . end
-        | if $reality and $o[0].scheme == "reality-hy2" then .reality += {sni: "", sni_auto: 1, limit: "orig"} else . end' || return 1
+        | if $s.net.manual == 1 then .net = $s.net else
+            .net.v4 = (if .net.v4 == "" then ($s.net.v4 // "") else .net.v4 end) | .net.v6 = (if .net.v6 == "" then ($s.net.v6 // "") else .net.v6 end)
+            | .net.v6_link = ($s.net.v6_link // 1)
+            | ($s.net.host // "") as $h | .net.host = (if $h == "" then .net.host elif $h == $s.net.v4 then .net.v4 elif $h == $s.net.v6 then .net.v6 else $h end) end
+        | (if $s.scheme == "reality-hy2" or $s.reality.self == 1 then $s.hy2 else null end) as $own
+        | if $reality then .reality = $s.reality else . end
+        | if $hy2 then .hy2 = $s.hy2 | .site = ($s.site // .site)
+          elif $own != null and (.hy2 != null or $reality) then .hy2 = ($own + (if .hy2 != null then {port: .hy2.port} else {} end)) | .site = $s.site else . end
+        | if $reality and .scheme == "reality-raw" and $own != null then .reality.self = 1 else . end' || return 1
     if ! reverse_supported "$new" && [[ $(homes_json) != '[]' ]]; then
         st_filter '.homes = [] | .users |= map(select(.out | startswith("home") | not))' || return 1
         note_add '这个方案不支持反向代理，内网机器的设置不会保留。'
     fi
     PORT_NOTE=''
     PREVIEW_NOTES=("${PREVIEW_NOTES[@]/确认安装后，将替换现有方案并生成新节点。/沿用现有的 UUID、密钥、落地和出口设置。}")
-    if [[ $new == reality-hy2 && $old == reality-raw ]]; then note_add 'REALITY 会改用你自己的域名，旧 REALITY 链接需要更新。'
-    elif [[ $new == reality-raw ]]; then note_add 'REALITY 会改用其他站点，旧 REALITY 链接需要更新。'; fi
+    if [[ $new == reality-hy2 && $old == reality-raw && $(jq -r '.reality.self // 0' "$STATE") != 1 ]]; then note_add 'REALITY 会改用你自己的域名，旧 REALITY 链接需要更新。'
+    elif [[ $new != hy2 && $old != hy2 ]]; then note_add 'REALITY 继续偷自己，旧 REALITY 链接照常可用。'; fi
     normalize_draft_for_apply
 }
 

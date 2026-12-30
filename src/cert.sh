@@ -77,7 +77,7 @@ domain_check() {
 domain_state_help() {
     case $1 in
         none) printf '%s' '查不到解析记录。请先在 Cloudflare 添加记录，等一两分钟再检查。' ;;
-        proxied) printf '%s' '域名开着 Cloudflare 代理（橙色云朵），UDP 无法通过。请改为「仅 DNS」，云朵变灰后再检查。' ;;
+        proxied) printf '%s' '域名开着 Cloudflare 代理（橙色云朵），流量到不了本机。请改为「仅 DNS」，云朵变灰后再检查。' ;;
         other) printf '%s' '解析指向另一台机器。请核对记录；本机没有 IPv6 时，请删掉 AAAA 记录。' ;;
         unknown) printf '%s' '暂时查不到解析结果，请确认域名已指向本机。' ;;
     esac
@@ -88,7 +88,7 @@ cert_live_dir() { printf '%s/live/%s' "$CERT_DIR" "$1"; }
 cert_verify_mode() { if [[ $(st .hy2.verify) == dns ]]; then printf 'dns'; else printf 'http'; fi; }
 
 # Port 80 stays open for renewals.
-cert_needs_port80() { scheme_has_hy2 "$(scheme)" && [[ $(cert_verify_mode) == http ]]; }
+cert_needs_port80() { cert_on && [[ $(cert_verify_mode) == http ]]; }
 
 # Accept only a certificate that ends at a root this system trusts. A self-signed one never passes.
 cert_check() {
@@ -116,7 +116,7 @@ cert_age() {
 }
 
 cert_needed() {
-    scheme_has_hy2 "$(scheme)" || return 1
+    cert_on || return 1
     ! cert_check "$(st .hy2.domain)" '' 259200
 }
 
@@ -217,7 +217,7 @@ cert_grant_access() {
 
 # Runs before the configuration is written, because the core reads the files when it tests it.
 cert_obtain() {
-    local domain kind rc=0
+    local domain kind proto port rc=0
     domain=$(st .hy2.domain)
     valid_domain "$domain" || { die '还没有填写有效的域名。'; return 1; }
     domain_check "$domain"
@@ -226,8 +226,8 @@ cert_obtain() {
         other) ui_warn "$domain $DOMAIN_NOTE，验证可能失败。" ;;
     esac
     if cert_needs_port80; then
-        while read -r _ rc kind; do
-            [[ $rc != 80 || $kind == 网页 ]] || { die 'HTTP 验证要用 TCP 80，请给入站换一个端口。'; return 1; }
+        while read -r proto port kind; do
+            [[ $proto/$port != tcp/80 || $kind == 网页 ]] || { die 'HTTP 验证要用 TCP 80，请给入站换一个端口。'; return 1; }
         done <<< "$(public_ports)"
         kind=$(fw_kind)
         if [[ -n $kind && $(st '.firewall // "auto"') == auto ]]; then
@@ -244,7 +244,7 @@ cert_obtain() {
 
 cert_timer_sync() {
     local unit=$SYSTEMD_DIR/zxray-cert file
-    if ! scheme_has_hy2 "$(scheme)"; then cert_timer_remove; return; fi
+    if ! cert_on; then cert_timer_remove; return; fi
     for file in "$unit.service" "$unit.timer"; do
         [[ ! -e $file && ! -L $file ]] || is_managed_file "$file" || { ui_warn "$file 不由本工具管理，未设置自动续期。"; return 1; }
     done
@@ -292,7 +292,7 @@ action_renew_cert() {
     local domain days due usable=0
     require_state
     (( STATE_READY )) || return 0
-    if ! scheme_has_hy2 "$(scheme)"; then ui_line '当前方案不使用域名证书。'; return 0; fi
+    if ! cert_on; then ui_line '当前方案不使用域名证书。'; return 0; fi
     domain=$(st .hy2.domain)
     if cert_check "$domain" && read -r days due < <(cert_age "$domain"; echo); then
         usable=1
@@ -311,11 +311,11 @@ action_renew_cert() {
     cert_grant_access "$domain" || return 1
     web_reload_cert || true
     # Xray reads a replaced certificate within an hour. After an unusable one it may have stopped looking.
-    if (( ! usable )); then svc_do restart xray || { die 'Xray 重启失败。'; return 1; }; fi
+    if (( ! usable )) && scheme_has_hy2 "$(scheme)"; then svc_do restart xray || { die 'Xray 重启失败。'; return 1; }; fi
     ui_step_done
     read -r days due < <(cert_age "$domain"; echo) || true
     ui_ok "证书已更新，还剩 ${days:-?} 天。"
-    (( ! usable )) || ui_note 'Xray 会在一小时内自动载入，不中断连接。'
+    (( ! usable )) || ! scheme_has_hy2 "$(scheme)" || ui_note 'Xray 会在一小时内自动载入，不中断连接。'
 }
 
 cert_summary() {
@@ -359,14 +359,15 @@ dm_build() {
 }
 
 ask_domain() {
-    local v cur v4 v6
+    local v cur v4 v6 why='橙色云朵会挡在前面，流量到不了本机。' eg=www
+    if scheme_has_hy2 "$(scheme)"; then why='橙色云朵不转发 UDP，hy2 会连不上。' eg=hy2; fi
     cur=$(st .hy2.domain)
     v4=${NET_V4:-$(st .net.v4)} v6=${NET_V6:-$(st .net.v6)}
     local -a rows=()
     [[ -z $v4 ]] || rows+=('A 记录' "$v4")
     [[ -z $v6 ]] || rows+=('AAAA 记录' "$v6${v4:+（可不加）}")
     [[ -z $cur ]] || rows+=('当前' "$cur")
-    input_page '域名证书' '填写域名' $'先在 Cloudflare 把域名解析到本机：\n1. DNS 里添加下面的记录，名称例如 hy2。\n2. 代理状态选「仅 DNS」，云朵须是灰色。\n橙色云朵不转发 UDP，hy2 会连不上。\n记录生效后，填写完整域名，例如 hy2.example.com。' "${rows[@]}"
+    input_page '域名证书' '填写域名' "先在 Cloudflare 把域名解析到本机："$'\n'"1. DNS 里添加下面的记录，名称例如 $eg。"$'\n2. 代理状态选「仅 DNS」，云朵须是灰色。\n'"$why"$'\n'"记录生效后，填写完整域名，例如 $eg.example.com。" "${rows[@]}"
     while :; do
         read_line '域名：' v "$cur" || return 1
         [[ -n $v ]] || return 1
@@ -377,7 +378,12 @@ ask_domain() {
     ui_line '正在检查解析…'
     domain_check "$v"
     [[ $v != "$cur" ]] || return 0
-    st_sets .hy2.domain "$v" && sync_self_site
+    set_hy2_domain "$v"
+}
+
+# Links that name the old domain as their address move along.
+set_hy2_domain() {
+    st_filter --arg d "$1" '(if (.net.host // "") != "" and .net.host == .hy2.domain then .net.host = $d else . end) | .hy2.domain = $d' && sync_self_site
 }
 
 ask_cf_token() {

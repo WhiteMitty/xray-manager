@@ -70,6 +70,15 @@ split_hosts() {
     else printf '%s %s' "$(st .net.v4)" "$(st .net.v6)"; fi
 }
 
+# The certificate is checked against the SNI, so an address works for Hysteria 2 as well.
+# The domain stands in only where no address was ever found.
+node_host() {
+    local h
+    h=$(st .net.host) || return 1
+    if [[ -z $h && $(scheme) == hy2 ]]; then h=$(st .hy2.domain); fi
+    printf '%s' "$h"
+}
+
 node_label() {
     local l identity=${3:-direct}
     l="$4-$1"
@@ -95,7 +104,7 @@ render_nodes() {
     s=$(scheme)
     NODES_TMP=$out
     : > "$NODES_TMP"
-    host=$(st .net.host)
+    host=$(node_host)
     hu=$(uri_host "$host")
     local id outtag port name label link user_port rows node_prefix v6=''
     node_prefix=$(node_name) || return 1
@@ -142,15 +151,14 @@ render_nodes() {
     fi
 
     if scheme_has_hy2 "$s"; then
-        # The domain is both the address and the name in the certificate.
-        local query domain
-        domain=$(st .hy2.domain)
+        local query
         port=$(st .hy2.port)
         query=$(hy2_link_query)
         while IFS=$'\t' read -r user_port name outtag id; do
             [[ $user_port == 0 ]] || continue
             label=$(node_label HY2 "$outtag" "$name" "$node_prefix")
-            node_add "$label" "hysteria2://$id@$domain:$port/?$query#$(url_encode "$label")" || return 1
+            link="hysteria2://$id@$hu:$port/?$query#$(url_encode "$label")"
+            node_add_with_v6 "$label" "$link" "$host" "$port" "$v6" || return 1
         done <<< "$rows"
     fi
 
@@ -328,6 +336,7 @@ nd_build() {
     ui_kv '订阅 Base64' "$SUB_B64"
     ui_note '重装前可在主页「迁移」导出全部参数，之后能恢复相同节点。'
     [[ -z $node_short_id_note ]] || ui_note "$node_short_id_note"
+    if [[ ${NODE_LINKS[*]} == *security=reality* ]]; then ui_note 'REALITY 连不上时请先更新客户端，核心太旧会被拒绝。'; fi
     TUI_FOOT='上下键 移动   回车 查看   c 复制   Esc 返回'
     TUI_FOOT_PLAIN="$(key_range "$n") 显示链接   回车 返回"
 }

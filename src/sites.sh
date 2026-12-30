@@ -341,12 +341,15 @@ sni_auto_select() {
 }
 
 edit_sni() {
-    local c d cur auto family old_ms=$SNI_BEST_MS hint drop=0
+    local c d cur auto family old_ms=$SNI_BEST_MS hint drop=0 now=0
+    local -a own=()
     cur=$(st .reality.sni)
+    if self_site_allowed "$(scheme)"; then own=('偷自己|用自己的域名和网页，自动申请证书'); fi
+    if self_site_on; then now=5; fi
     hint=$'SNI 匹配但未通过认证的连接会转给此站。\n站点须支持 TLS 1.3 和 HTTP/2，且证书有效。'
     if mldsa_on; then hint+=$'\n'"已开启 ML-DSA-65，证书链还须超过 $MLDSA_MIN_CHAIN 字节。"; fi
-    option_page c 0 '伪装站点' "$hint" \
-        '自动挑选|选择握手最快的可用站点' '手动输入|指定站点域名' '检测候选站点|查看证书链长度和握手耗时' '候选列表|编辑自动测速的站点'
+    option_page c "$now" '伪装站点' "$hint" \
+        '自动挑选|选择握手最快的可用站点' '手动输入|指定站点域名' '检测候选站点|查看证书链长度和握手耗时' '候选列表|编辑自动测速的站点' "${own[@]}"
     case $c in
         1)
             auto=1
@@ -385,6 +388,10 @@ edit_sni() {
             pick_site || return 0
             d=$PICKED_SITE drop=$PICKED_DROP auto=0 ;;
         4) edit_sni_pool; return ;;
+        5)
+            (( ! now )) || return 0
+            confirm_identity_change '改为偷自己' && choose_self_site
+            return ;;
         *) return 0 ;;
     esac
     set_site "$d" "$auto" "$drop" || SNI_BEST_MS=$old_ms
@@ -398,7 +405,8 @@ set_site() {
     if [[ $d != "$cur" ]]; then confirm_identity_change "把伪装站点改为 $d" || return 1; fi
     if [[ $d != "$cur" || $(st '.reality.sni_auto // 0') != "$auto" || $drop == 1 ]]; then
         st_filter --arg domain "$d" --argjson auto "$auto" --argjson drop "$drop" \
-            '.reality |= (.sni = $domain | .sni_auto = $auto | if $drop == 1 then .mldsa65 = 0 else . end)' || return 1
+            '.reality |= (.sni = $domain | .sni_auto = $auto | if $drop == 1 then .mldsa65 = 0 else . end
+                | if .self == 1 then .self = 0 | .limit = "orig" else . end)' || return 1
     fi
     if (( ! auto )); then SNI_BEST_MS=0; fi
     return 0

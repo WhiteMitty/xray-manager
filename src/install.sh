@@ -97,14 +97,14 @@ install_files_and_services() {
         atomic_install "$STAGE/config.json" "$CONFIG_FILE" 640 '' "root:$SERVICE_USER"
         local pre='' after=''
         web_publish_current || return 1
-        if scheme_has_hy2 "$(scheme)"; then
+        if cert_on; then
             local live
             live=$(cert_live_dir "$(st .hy2.domain)")
             cert_grant_access "$(st .hy2.domain)" || return 1
             check_service_access "$XRAY_BIN" "$live/fullchain.pem" "$live/key.pem" || return 1
-            pre=$HY2_BUFFER_CMD
+            if scheme_has_hy2 "$(scheme)"; then pre=$HY2_BUFFER_CMD; fi
             if self_site_on; then
-                pre+=$'\nExecStartPre='${WEB_WAIT_CMD/__SOCK__/$NGINX_RUN/site.sock}
+                pre+=${pre:+$'\nExecStartPre='}${WEB_WAIT_CMD/__SOCK__/$NGINX_RUN/site.sock}
                 after=zxray-nginx.service
             fi
         fi
@@ -589,10 +589,11 @@ mt_build() {
     if prev_state_ok && rollback_time=$(date -r "$DATA_DIR/state.prev.json" '+%m-%d %H:%M' 2>/dev/null); then
         tui_item 6 '回滚配置' '' "恢复 $rollback_time 保存的配置"
     fi
-    if [[ $(jq -r .scheme "$STATE" 2>/dev/null) == *hy2 ]]; then
+    if jq -e '(.scheme | endswith("hy2")) or .reality.self == 1' "$STATE" >/dev/null 2>&1; then
         tui_item 7 '域名证书' '' '查看有效期，必要时重新申请'
         tui_item 8 '更新网页' '' '重新获取伪装网页，不重启服务'
     fi
+    tui_item 9 '更新脚本' '' '从 GitHub 获取最新版，不影响节点'
     TUI_FOOT='上下键 移动   回车 选择   Esc 返回'
 }
 
@@ -614,6 +615,7 @@ action_maintain() {
             6) run_sub action_rollback ;;
             7) run_sub action_renew_cert ;;
             8) run_sub action_web_update ;;
+            9) run_sub action_self_update; (( SUB_RC != RC_RELOAD )) || exit "$RC_RELOAD" ;;
         esac
     done
 }
@@ -656,15 +658,17 @@ action_install_cli() {
     [[ -z $CLI_CORE_TAG ]] || st_sets .core.xray "$CLI_CORE_TAG"
     # Set before a site is chosen, so that only sites which can carry the signature count.
     (( ! CLI_MLDSA )) || st_set .reality.mldsa65 1
-    if scheme_has_hy2 "$s"; then
+    if [[ -n $CLI_DOMAIN ]] || scheme_has_hy2 "$s"; then
+        hy2_defaults || return 1
         valid_domain "$CLI_DOMAIN" || { die "域名格式不正确：$CLI_DOMAIN"; return 1; }
-        st_sets .hy2.domain "${CLI_DOMAIN,,}"
+        set_hy2_domain "${CLI_DOMAIN,,}" || return 1
         case $CLI_PAGE in
             '') ;;
-            /*|https://*) st_filter --arg s "$CLI_PAGE" '.site = {page: "own", source: $s, stamp: ""}' ;;
+            /*|https://*) st_filter --arg s "$CLI_PAGE" '.site += {page: "own", source: $s, stamp: ""}' ;;
             *) st_sets .site.page "$CLI_PAGE" ;;
         esac
         if [[ -n $CLI_PAGE && $s == hy2 ]]; then st_sets .hy2.masq site; fi
+        if self_site_allowed "$s"; then st_set .reality.self 1; fi
         sync_self_site
         if [[ -n ${CF_Token:-} ]]; then st_sets .hy2.verify dns; st_sets .hy2.cf_token "$CF_Token"; fi
     fi
