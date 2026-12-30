@@ -50,6 +50,14 @@ new_uuid() {
     fi
 }
 
+# 32 letters and digits, about 190 bits.
+new_password() {
+    local v
+    v=$(openssl rand -base64 72 | tr -d '+/=\n') || return 1
+    [[ ${#v} -ge 32 ]] || return 1
+    printf '%s' "${v:0:32}"
+}
+
 random_path() {
     local h
     h=$(rand_hex 6) || return 1
@@ -571,6 +579,7 @@ random_free_port() {
                 (( rc == 1 )) || continue 2
             done
             rc=0; port_in_draft "$p" || rc=$?
+            if (( rc == 1 )); then rc=0; udp_in_draft "$p" both || rc=$?; fi
             case $rc in
                 1) printf '%s' "$p"; return 0 ;;
                 2) die '无法读取草稿中的端口。'; return 1 ;;

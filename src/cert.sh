@@ -173,10 +173,11 @@ cert_issue() {
         if [[ -n $(listeners tcp 80) ]]; then
             die '现在运行的方案正在使用 TCP 80，无法完成 HTTP 验证。' '请先把用到 80 的端口映射或入站换个端口并应用，再回来更换方案。'; return 1
         fi
-        # acme.sh answers through either one.
-        if ! have socat && ! have python3; then
+        # Without socat acme.sh answers through python3, but closes before it has read the request.
+        # The check then sees a reset connection now and then, so python3 is only the second choice.
+        if ! have socat; then
             pkg_refresh >> "$STEP_LOG" 2>&1 || true
-            pkg_install --no-remove socat >> "$STEP_LOG" 2>&1 || { die '安装 socat 失败，无法完成 HTTP 验证。'; return 1; }
+            pkg_install --no-remove socat >> "$STEP_LOG" 2>&1 || have python3 || { die '安装 socat 失败，无法完成 HTTP 验证。'; return 1; }
         fi
         args+=(--standalone)
     fi
@@ -235,7 +236,7 @@ cert_obtain() {
             if (( rc )); then
                 # Firewall changes need a transaction, so that a failure takes them back.
                 tx_begin repair || return 1
-                fw_sync || return 1
+                fw_sync keep || return 1
             fi
         fi
     fi
@@ -300,7 +301,10 @@ action_renew_cert() {
             ui_ok "$domain 的证书有效，还剩 $days 天。"
             [[ $ACTION == menu ]] || return 0
             ui_note '到期前会自动续期。同一域名每周只能申请 5 次。'
+            # The timer and other sessions need not wait while someone reads this.
+            pause_draft_lock || return 1
             ask_no '现在重新申请？' || return 0
+            resume_draft_lock || return 1
         fi
     fi
     STEP_NO=0 STEP_TOTAL=1
@@ -338,7 +342,7 @@ cert_status() {
     elif timeout -k 2 5 systemctl is-failed --quiet zxray-cert.service 2>/dev/null; then v="${C_YELLOW}上次失败$C_RESET"
     else v="${C_GREEN}已启用$C_RESET"; fi
     ui_kv '自动续期' "$v" '日志：journalctl -u zxray-cert'
-    if web_on; then ui_kv '伪装网页' "$(web_page_label "$(web_page)")" "$(self_site_on && printf 'https://%s' "$domain")"; fi
+    if web_on; then ui_kv '伪装网页' "$(web_page_label "$(web_page)")" "$(! self_site_on || web_url)"; fi
 }
 
 dm_build() {
@@ -386,13 +390,15 @@ set_hy2_domain() {
     st_filter --arg d "$1" '(if (.net.host // "") != "" and .net.host == .hy2.domain then .net.host = $d else . end) | .hy2.domain = $d' && sync_self_site
 }
 
+valid_cf_token() { [[ $1 =~ ^[A-Za-z0-9_-]{30,128}$ ]]; }
+
 ask_cf_token() {
     local v
     input_page --literal '域名证书' 'Cloudflare API Token' $'在 Cloudflare「我的个人资料 → API 令牌」创建。\n选模板「编辑区域 DNS」，区域只选你的主域名。\nToken 仅 root 可读，保存在本机用于续期。'
     while :; do
         read_line 'Token：' v '' literal || return 1
         [[ -n $v ]] || return 1
-        if [[ $v =~ ^[A-Za-z0-9_-]{30,128}$ ]]; then st_sets .hy2.cf_token "$v"; return; fi
+        if valid_cf_token "$v"; then st_secret .hy2.cf_token "$v"; return; fi
         ui_warn 'Token 格式不正确，请复制完整内容。'
     done
 }

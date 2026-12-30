@@ -40,7 +40,8 @@ remove_private_files() {
             # Older Debian/Ubuntu releases precreated these files even under systemd.
             for s in "${MANAGED_SERVICES[@]}"; do logs+=("$s.log"); done ;;
         "$NGINX_DIR")
-            [[ -L $NGINX_DIR ]] || rmdir -- "$NGINX_DIR/temp" 2>/dev/null || true
+            # Nginx makes its own folders below temp when it has to buffer a request.
+            if [[ -d $NGINX_DIR/temp && ! -L $NGINX_DIR && ! -L $NGINX_DIR/temp ]]; then rm -rf -- "$NGINX_DIR/temp" || return 1; fi
             files=(nginx.conf)
             logs=(error.log) ;;
         *) return 1 ;;
@@ -175,10 +176,15 @@ action_uninstall() {
     ui_rule
     pause_draft_lock || return 1
     ask_no '确定完整卸载？' || exit "$RC_QUIET"
-    local drop_cert=0
+    local drop_cert=0 cert_note=''
     if [[ -d $CERT_DIR && ! -L $CERT_DIR ]]; then
-        ui_note '同一域名每周只能申请 5 次证书。打算重装可保留证书。'
-        if ask_no '同时删除域名证书和私钥？'; then drop_cert=1; fi
+        if (( ASSUME_YES )); then drop_cert=$FORCE
+        else
+            ui_blank
+            ui_line '域名证书可以保留，重装同一域名时直接使用，不用重新申请。'
+            ui_note '同一域名每周最多申请 5 次，删掉后反复重装会用完次数。'
+            if ask_no '同时删除域名证书和私钥？选「否」保留。'; then drop_cert=1; fi
+        fi
     fi
     resume_draft_lock || return 1
     if [[ $(jq -r '.meta.created_user // 0' "$STATE" 2>/dev/null) == 1 ]]; then
@@ -250,10 +256,11 @@ action_uninstall() {
     if is_manager_launcher "$QUICK_BIN"; then rm -f -- "$QUICK_BIN" || return 1; fi
     tx_commit || return 1
     cert_timer_remove || ui_warn '证书续期任务未能删除，请检查 zxray-cert.timer。'
-    if (( drop_cert )); then rm -rf -- "$CERT_DIR" || ui_warn "证书目录未能删除：$CERT_DIR"
+    if (( drop_cert )); then
+        if rm -rf -- "$CERT_DIR"; then cert_note='域名证书和私钥已删除。'; else ui_warn "证书目录未能删除：$CERT_DIR"; fi
     elif [[ -d $CERT_DIR/live && ! -L $CERT_DIR ]]; then
         chown -R root:root "$CERT_DIR/live"
-        ui_note "域名证书保留在 $CERT_DIR，仅 root 可读。"
+        cert_note="域名证书保留在 $CERT_DIR，仅 root 可读。"$'\n''不再使用这个域名时，可以手动删除该目录。'
     fi
     release_uninstall_packages "$STAGE/state-old.json"
     if (( own_user )); then
@@ -261,6 +268,7 @@ action_uninstall() {
     fi
     jq -r '.meta.created_dirs // [] | .[]' "$STAGE/state-old.json" 2>/dev/null | remove_created_dirs
     ui_step_done
+    [[ -z $cert_note ]] || ui_note "$cert_note"
     cleanup_source_scripts
     if (( SOURCE_CLEANUP_LEFT )); then ui_warn '卸载完成；部分原始脚本保留，见上方路径。'
     elif (( ${#retained[@]} )); then ui_ok '卸载完成，其他进程使用的核心及相关文件已保留。'

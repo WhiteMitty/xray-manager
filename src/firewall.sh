@@ -314,7 +314,9 @@ fw_mutate() {
     done
 }
 
+# With "keep", old rules stay: the services that need them are still running.
 fw_sync() {
+    local keep_old=${1:-}
     local kind r scope zone='' rc records mode auto=0 v6_disabled=0
     local -a old=() keep=() want=() scopes=() split_old=()
     kind=$(fw_kind)
@@ -392,6 +394,7 @@ fw_sync() {
             keep+=("$r")
             continue
         fi
+        if [[ $keep_old == keep ]]; then keep+=("$r"); continue; fi
         fw_mutate remove "$scope" "${r#*:}" || return 1
     done
     for r in "${want[@]}"; do

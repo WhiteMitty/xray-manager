@@ -62,6 +62,9 @@ home_rules() {
 
 validate_homes() {
     local rows tag key nets target port host to
+    # Without a network a node for the LAN would reach nothing.
+    tag=$(jq -r '[(.homes // [])[] | select((.access == "lan" or .access == "both") and (.nets | length) == 0) | .tag][0] // ""' "$DRAFT") || return 1
+    [[ -z $tag ]] || { die "$(home_label "$tag") 还没有填写内网范围。"; return 1; }
     rows=$(jq -r '(.homes // [])[] | [.tag, .key, (.nets | join(","))] | @tsv' "$DRAFT") || { die '反向代理的设置无法读取。'; return 1; }
     [[ -n $rows ]] || return 0
     reverse_supported "$(scheme)" || { die '当前方案不支持反向代理。'; return 1; }
@@ -93,7 +96,7 @@ reverse_link_json() {
         net=xhttp
         if [[ $(st .xhttp.enc) == 1 ]]; then enc=$(enc_string client); else flow=''; fi
     elif [[ $s == enc ]]; then enc=$(enc_string client); fi
-    jq -c --arg id "$id" --arg a "$address" --argjson p "$port" --arg back "$back" --arg flow "$flow" --arg net "$net" \
+    jq -c --rawfile id <(printf '%s' "$id") --arg a "$address" --argjson p "$port" --arg back "$back" --arg flow "$flow" --arg net "$net" \
         --rawfile enc <(printf '%s' "$enc") --arg sid "$(if scheme_has_reality "$s"; then reality_short_id; fi)" \
         --argjson reality "$(if scheme_has_reality "$s"; then echo true; else echo false; fi)" --argjson pq "$(if mldsa_on; then echo true; else echo false; fi)" '
         {tag:"to-vps", protocol:"vless", settings:({address:$a, port:$p, id:$id, encryption:$enc}
@@ -114,7 +117,7 @@ home_client_json() {
     if ver_ge "$version" 26.12.22; then key=firewall; fi
     link=$(reverse_link_json "$(home_get "$tag" .key)" "$(st .net.host)" "$(reverse_entry_port)" from-vps) &&
         answer=$(block_outbound_json "$version" answer http) || return 1
-    jq --arg t "$tag" --arg key "$key" --arg probe "$HOME_PROBE" --argjson link "$link" --argjson answer "$answer" '
+    jq --arg t "$tag" --arg key "$key" --arg probe "$HOME_PROBE" --slurpfile link <(printf '%s' "$link") --argjson answer "$answer" '
         (.homes[] | select(.tag == $t)) as $h
         | ["0.0.0.0/8","10.0.0.0/8","100.64.0.0/10","127.0.0.0/8","169.254.0.0/16","172.16.0.0/12","192.0.0.0/24","192.168.0.0/16",
            "198.18.0.0/15","224.0.0.0/3","::/127","fc00::/7","fe80::/10","ff00::/8"] as $private
@@ -125,7 +128,7 @@ home_client_json() {
                 + (if ($h.access == "lan" or $h.access == "both") and ($h.nets | length) > 0 then [{action:"allow", network:"tcp,udp", ip:$h.nets}] else [] end)
                 + (if $h.access == "exit" or $h.access == "both" then [{action:"block", ip:$private}, {action:"allow", network:"tcp,udp"}] else [] end)
                 + [{action:"block"}])}},
-             $answer, $link],
+             $answer, $link[0]],
            routing:{domainStrategy:"AsIs", rules:[
              {type:"field", inboundTag:["from-vps"], domain:["full:" + $probe], outboundTag:"answer"},
              {type:"field", inboundTag:["from-vps"], outboundTag:"home"}]}}' "$DRAFT"
@@ -151,7 +154,7 @@ homes_report() {
         if ! grep -q "^$tag " "$STAGE/homes-before.txt" 2>/dev/null; then fresh+="${fresh:+、}$(home_label "$tag")"
         elif ! grep -Fxq "$tag $sum" "$STAGE/homes-before.txt"; then changed+="${changed:+、}$(home_label "$tag")"; fi
     done < <(homes_snapshot)
-    [[ -z $fresh ]] || ui_warn "$fresh 还要在内网机器上安装。配置在主页「反向代理」。"
+    [[ -z $fresh ]] || ui_warn "$fresh 还要在内网机器上安装，见主页「反向代理」。"
     [[ -z $changed ]] || ui_warn "$changed 的内网端配置有变，请到主页「反向代理」重新复制。"
 }
 
@@ -193,6 +196,50 @@ reverse_value() {
     if (( n == 0 )); then printf '关\t从外面访问没有公网 IP 的机器'; return 0; fi
     printf '%s 台内网机器' "$n"
     for tag in $(jq -r '(.homes // [])[].tag' "$DRAFT"); do printf '\n\t%s  %s，%s' "$(home_label "$tag")" "$(home_get "$tag" .name)" "$(home_summary "$tag")"; done
+}
+
+# Which other machine covers part of the same addresses? A client could not tell the two apart.
+homes_same_net() {
+    local tag=$1 other a b
+    local -a mine=() theirs=()
+    home_uses_nets "$tag" || return 1
+    mapfile -t mine < <(home_get "$tag" '.nets[]')
+    for other in $(jq -r --arg t "$tag" '(.homes // [])[] | select(.tag != $t) | .tag' "$DRAFT"); do
+        home_uses_nets "$other" || continue
+        mapfile -t theirs < <(home_get "$other" '.nets[]')
+        for a in "${mine[@]}"; do for b in "${theirs[@]}"; do
+            if nets_overlap "$a" "$b"; then home_label "$other"; return 0; fi
+        done; done
+    done
+    return 1
+}
+
+home_uses_nets() { [[ $(home_get "$1" .access) == @(lan|both) ]]; }
+
+nets_overlap() {
+    local bits other
+    [[ $1 != "$2" ]] || return 0
+    [[ $1 != *:* && $2 != *:* ]] || return 1
+    bits=$(( 10#${1##*/} )) other=$(( 10#${2##*/} )); (( bits <= other )) || bits=$other
+    (( ($(ipv4_number "${1%/*}") >> (32 - bits)) == ($(ipv4_number "${2%/*}") >> (32 - bits)) ))
+}
+
+home_net_warning() {
+    local other
+    other=$(homes_same_net "$1") || return 0
+    printf '%s与%s的网段重叠，无法同时访问，建议改用不同网段。' "$(home_label "$1")" "$other"
+}
+
+# What the node link of this machine is good for.
+home_usage() {
+    local nets node
+    nets=$(home_get "$1" '.nets | join("、")'); node="「…-$(home_label "$1")」节点"
+    case $(home_get "$1" .access) in
+        both) printf '%s能访问 %s，其他网站也从那边的宽带出去。' "$node" "$nets" ;;
+        lan) printf '%s只能访问 %s，不能上网。' "$node" "$nets" ;;
+        exit) printf '%s只用那边的宽带上网，不能访问内网。' "$node" ;;
+        *) printf '没有节点链接，直接访问 VPS 上映射的端口。' ;;
+    esac
 }
 
 # Put each machine next to its former self, so that deleting one does not shift the rest.
@@ -251,61 +298,100 @@ ask_home_name() {
     done
 }
 
+# 192.168.9.1 and 192.168.9.1/24 both stand for the network 192.168.9.0/24.
+tidy_home_net() {
+    local ip=${1%%/*} bits=24 n
+    if ! valid_ipv4 "$ip"; then printf '%s' "$1"; return 0; fi
+    if [[ $1 == */* ]]; then bits=${1#*/}; fi
+    if [[ ! $bits =~ ^[0-9]{1,2}$ ]] || (( 10#$bits < 8 || 10#$bits > 32 )); then printf '%s' "$1"; return 0; fi
+    bits=$(( 10#$bits )); n=$(ipv4_number "$ip"); n=$(( n >> (32 - bits) << (32 - bits) ))
+    printf '%d.%d.%d.%d/%d' $(( n >> 24 )) $(( n >> 16 & 255 )) $(( n >> 8 & 255 )) $(( n & 255 )) "$bits"
+}
+
+# Read networks as people write them. HOME_NETS gets the list, HOME_NET_BAD the first entry that is not one.
+read_home_nets() {
+    local one list=${1//[，、 ]/,} tidy=''
+    local -a parts=()
+    HOME_NETS='[]' HOME_NET_BAD=''
+    IFS=, read -r -a parts <<< "$list"
+    for one in "${parts[@]}"; do
+        [[ -n $one ]] || continue
+        one=$(tidy_home_net "$one")
+        valid_home_net "$one" || { HOME_NET_BAD=$one; return 1; }
+        tidy+=${tidy:+,}$one
+    done
+    HOME_NETS=$(jq -cn --arg v "$tidy" '$v | split(",") | map(select(length > 0)) | unique')
+}
+
 ask_home_nets() {
-    local __hr_v __hr_one __hr_bad __hr_list
+    local __hr_v __hr_text
     while :; do
         read_line '内网范围：' __hr_v "$2" || return 1
         [[ -n $__hr_v ]] || return 1
-        __hr_bad='' __hr_list=${__hr_v//[，、 ]/,}
-        for __hr_one in ${__hr_list//,/ }; do valid_home_net "$__hr_one" || __hr_bad=$__hr_one; done
-        if [[ -z $__hr_bad ]]; then
-            printf -v "$1" '%s' "$(jq -cn --arg v "$__hr_list" '$v | split(",") | map(select(length > 0)) | unique')"; return 0
+        if read_home_nets "$__hr_v" && [[ $HOME_NETS != '[]' ]]; then
+            __hr_text=$(jq -r 'join(",")' <<< "$HOME_NETS")
+            [[ $__hr_text == "$__hr_v" ]] || ui_note "按 $__hr_text 保存。"
+            printf -v "$1" '%s' "$HOME_NETS"; return 0
         fi
-        ui_warn "格式不正确：$__hr_bad。例如 192.168.1.0/24，多个用逗号分开。"
+        ui_warn "格式不正确${HOME_NET_BAD:+：$HOME_NET_BAD}。例如 192.168.1.0/24，多个用逗号分开。"
     done
 }
 
 choose_home_access() {
     local __ha_c __ha_cur
-    index_of __ha_cur "$2" lan both exit map
+    __ha_cur=0
+    [[ -z $2 ]] || index_of __ha_cur "$2" both exit lan map
     option_page __ha_c "$__ha_cur" '访问方式' '会多一条节点链接，用它的流量全部送到这台内网机器。' \
-        '访问内网|只能到设定的内网范围，推荐' '内网和上网|访问内网，其他网站也从它出去' \
-        '从它上网|借用它的宽带 IP，不能访问内网' '只用端口映射|不提供节点链接'
+        '内网和上网|能进内网，也用它的宽带上网，适合自用' '从它上网|只用它的宽带上网，适合分给别人' \
+        '访问内网|只能到设定的网段，不能上网' '只用端口映射|不提供节点链接'
     [[ -n $__ha_c ]] || return 1
-    case $__ha_c in 1) printf -v "$1" lan ;; 2) printf -v "$1" both ;; 3) printf -v "$1" 'exit' ;; 4) printf -v "$1" map ;; esac
+    case $__ha_c in 1) printf -v "$1" both ;; 2) printf -v "$1" 'exit' ;; 3) printf -v "$1" lan ;; 4) printf -v "$1" map ;; esac
 }
+
+readonly HOME_NET_HINT=$'填写那台机器所在的网段。IP 是 192.168.9.10，就填 192.168.9.0/24。\n有二级路由时，填二级路由的网段，机器也要接在二级路由下面。\n每处住所的网段最好不同，和你平时所在的网络也不要相同。'
 
 add_home() {
     local n name nets access tag
     n=$(jq '(.homes // []) | length' "$DRAFT")
     if (( n >= HOME_MAX )); then TUI_MSG="最多添加 $HOME_MAX 台内网机器。"; return 0; fi
     n=$(jq '[(.homes // [])[].tag | ltrimstr("home") | tonumber] | (max // 0) + 1' "$DRAFT")
-    input_page --literal '添加内网机器' '第 1 步，共 3 步' '起一个好认的名称，例如 home-pc。'
+    input_page --literal '添加内网机器' '第 1 步' $'起一个好认的名称，例如 home-pc。\n有几处住所就添加几台，每处各有自己的配置和节点。'
     ask_home_name name '' || return 0
-    input_page '添加内网机器' '第 2 步，共 3 步' $'填写它所在的内网网段，只有这个范围能被访问。\n多数家用路由器是 192.168.1.0/24，可在那台机器上查看 IP。\n例如 IP 是 192.168.31.5，就填 192.168.31.0/24。'
-    ask_home_nets nets 192.168.1.0/24 || return 0
-    choose_home_access access lan || return 0
+    choose_home_access access '' || return 0
+    nets='[]'
+    if [[ $access == @(lan|both) ]]; then
+        input_page '添加内网机器' '第 3 步' "$HOME_NET_HINT"
+        ask_home_nets nets 192.168.1.0/24 || return 0
+    fi
     tag=home$n
-    st_filter --arg t "$tag" --arg n "$name" --argjson nets "$nets" --arg a "$access" --arg key "$(new_uuid)" --arg id "$(new_uuid)" '
+    st_filter --arg t "$tag" --arg n "$name" --argjson nets "$nets" --arg a "$access" --rawfile key <(printf '%s' "$(new_uuid)") --rawfile id <(printf '%s' "$(new_uuid)") '
         .homes = ((.homes // []) + [{tag:$t, name:$n, key:$key, access:$a, nets:$nets, maps:[]}])
         | .users += [{name:$t, id:$id, out:$t}]' || return 1
-    TUI_MSG="$(home_label "$tag")已加入草稿。需要端口映射请进入它继续添加。"
+    TUI_MSG=$(home_net_warning "$tag")
+    [[ -n $TUI_MSG ]] || TUI_MSG="$(home_label "$tag")已加入草稿。需要端口映射请进入它继续添加。"
 }
 
 hm_build() {
-    local maps
+    local maps maps_key=3
     ui_page "$(home_label "$HOME_TAG")" "$(home_get "$HOME_TAG" .name)"
     maps=$(home_get "$HOME_TAG" '.maps | length')
     tui_item 1 '名称' "$(home_get "$HOME_TAG" .name)" '' '只用来辨认。'
     tui_item 2 '访问方式' "$(home_access_label "$(home_get "$HOME_TAG" .access)")" '' '用节点链接访问时，能到达哪些地方。'
-    tui_item 3 '内网范围' "$(home_get "$HOME_TAG" '.nets | join("，")')" '' '只有这个范围内的地址能被访问。'
-    tui_item 4 '端口映射' "$(if (( maps )); then printf '%s 条' "$maps"; else printf '无'; fi)" '把 VPS 的端口转到内网服务' '不用客户端，直接访问 VPS 的端口就能到达。'
+    if home_uses_nets "$HOME_TAG"; then maps_key=4; tui_item 3 '内网范围' "$(home_get "$HOME_TAG" '.nets | join("，")')" '' '只有这个范围内的地址能被访问。'; fi
+    tui_item "$maps_key" '端口映射' "$(if (( maps )); then printf '%s 条' "$maps"; else printf '无'; fi)" '把 VPS 的端口转到内网服务' '不用客户端，直接访问 VPS 的端口就能到达。'
     ui_blank
     tui_item d '删除' '' '链接、映射和隧道一起删除'
     TUI_HELP_H=1
     TUI_FOOT='上下键 移动   回车 修改   Esc 返回'
 }
 HOME_TAG=''
+
+edit_home_nets() {
+    local nets cur
+    cur=$(home_get "$HOME_TAG" '.nets | join(",")')
+    input_page '内网范围' "$(home_label "$HOME_TAG")" "$HOME_NET_HINT"$'\n多个网段用逗号分开。'
+    ask_home_nets nets "${cur:-192.168.1.0/24}" && home_set "$HOME_TAG" .nets "$nets"
+}
 
 edit_home() {
     local sel=0 v
@@ -317,9 +403,13 @@ edit_home() {
         case ${TUI_IKEYS[$TUI_CUR]} in
             1) input_page --literal '名称' "$(home_label "$HOME_TAG")" ''
                 ! ask_home_name v "$(home_get "$HOME_TAG" .name)" || home_set "$HOME_TAG" .name "$(jq -cn --arg v "$v" '$v')" ;;
-            2) ! choose_home_access v "$(home_get "$HOME_TAG" .access)" || home_set "$HOME_TAG" .access "\"$v\"" ;;
-            3) input_page '内网范围' "$(home_label "$HOME_TAG")" '多个范围用逗号分开，尽量只填需要的。'
-                ! ask_home_nets v "$(home_get "$HOME_TAG" '.nets | join(",")')" || home_set "$HOME_TAG" .nets "$v" ;;
+            2) choose_home_access v "$(home_get "$HOME_TAG" .access)" || continue
+                if [[ $v == @(lan|both) && $(home_get "$HOME_TAG" '.nets | length') == 0 ]]; then edit_home_nets || continue; fi
+                home_set "$HOME_TAG" .access "\"$v\""
+                TUI_MSG=$(home_net_warning "$HOME_TAG") ;;
+            3) if ! home_uses_nets "$HOME_TAG"; then edit_home_maps; continue; fi
+                edit_home_nets || continue
+                TUI_MSG=$(home_net_warning "$HOME_TAG") ;;
             4) edit_home_maps ;;
             d) ask_no "删除$(home_label "$HOME_TAG")？应用后，那台机器将连不上来。" || continue
                 st_filter --arg t "$HOME_TAG" '.homes |= map(select(.tag != $t)) | .users |= map(select(.out != $t))'
@@ -411,8 +501,8 @@ action_reverse() {
         sel=$TUI_CUR
         [[ $TUI_KEY == ENTER ]] || exit "$RC_QUIET"
         tag=${HOME_TAGS[$TUI_CUR]}
-        option_page c 0 "$(home_label "$tag")" '内网机器只需要能上网，不用公网 IP，也不用改路由器。' \
-            'Linux 命令|整段复制到内网机器运行' '配置文件|Windows、macOS、路由器使用' '检测连接|看它有没有连上来'
+        option_page c 0 "$(home_label "$tag")" "$(home_usage "$tag")"$'\n内网机器只需要能上网，不用公网 IP，也不用改路由器。' \
+            'Linux 命令|整段复制到内网机器运行' '配置文件|Windows、macOS、路由器使用' '检测连接|看它有没有连上来' '使用说明|多处住所、互通和分流'
         case $c in
             1) show_home_linux "$tag" ;;
             2) show_home_config "$tag" ;;
@@ -426,8 +516,31 @@ action_reverse() {
                     ui_code '  journalctl -u xray@home -n 20'
                 fi
                 ui_pause ;;
+            4) show_home_guide ;;
         esac
     done
+}
+
+show_home_guide() {
+    ui_page '使用说明' '反向代理'
+    ui_group '多处住所'
+    ui_line "每处添加一台机器，最多 $HOME_MAX 处，各有自己的配置和节点。"
+    ui_line '各处网段要不同，例如 192.168.9.0/24 和 192.168.10.0/24。'
+    ui_blank
+    ui_group '二级路由'
+    ui_line '运行 Xray 的机器要接在二级路由下面，或就是二级路由。'
+    ui_line '接在上级路由时，进不了二级路由里面。'
+    ui_blank
+    ui_group '两处互通'
+    ui_line 'A 处的设备用 B 的节点访问 B，B 处用 A 的节点访问 A。'
+    ui_line '装在路由器上，那一处的所有设备就都能用。'
+    ui_blank
+    ui_group '客户端分流'
+    ui_line '让各处的网段走各自的内网节点，其余走普通节点。'
+    ui_line '并关闭客户端的「绕过局域网」，否则请求不会发到 VPS。'
+    ui_blank
+    ui_note '速度取决于那边宽带的上行，流量会经过 VPS。'
+    ui_pause
 }
 
 # Printed without indent, so that it can be selected as it is.

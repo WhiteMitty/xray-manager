@@ -18,6 +18,9 @@ st_set() { st_filter --argjson v "$2" "$1 = \$v"; }
 
 st_sets() { st_filter --arg v "$2" "$1 = \$v"; }
 
+# Secrets go through a pipe, never as an argument that every local user can see.
+st_secret() { st_filter --rawfile v <(printf '%s' "$2") "$1 = \$v"; }
+
 load_state_draft() {
     DRAFT=$STAGE/draft.json
     cp -f -- "$STATE" "$DRAFT" || return 1
@@ -61,6 +64,17 @@ ss_core() {
 needs_xray() { ! needs_ss_rust; }
 
 needs_ss_rust() { [[ $(ss_core) == ss-rust ]]; }
+
+# Hysteria 2 and mappings that take UDP. Hysteria 2 itself is the only caller with "udp".
+udp_in_draft() {
+    local rc=0
+    [[ -n $DRAFT ]] || return 1
+    valid_port "$1" || return 2
+    jq -e --argjson p "$((10#$1))" --arg who "$2" '[(if $who != "udp" and (.scheme | endswith("hy2")) then .hy2.port else empty end),
+        ((.homes // [])[].maps[] | select(.net | contains("udp")) | .port)] | index($p) != null' "$DRAFT" >/dev/null 2>&1 || rc=$?
+    (( rc <= 1 )) && return "$rc"
+    return 2
+}
 
 port_in_draft() {
     local rc
@@ -249,7 +263,7 @@ finalize_identity() {
             st_set "$field" "$p"
         fi
     fi
-    if scheme_has_hy2 "$s"; then finalize_hy2 || return 1
+    if scheme_has_hy2 "$s"; then finalize_hy2 "$xray" || return 1
     elif self_site_on; then valid_domain "$(st .hy2.domain)" || { die '偷自己还没有填写有效的域名。'; return 1; }; fi
     if needs_enc_keys; then
         private=$(st .enc.server_key) || return 1
@@ -398,6 +412,7 @@ carry_users_from_state() {
         st_filter '.homes = [] | .users |= map(select(.out | startswith("home") | not))' || return 1
         note_add '这个方案不支持反向代理，内网机器的设置不会保留。'
     fi
+    hy2_adopt_passwords || return 1
     PORT_NOTE=''
     PREVIEW_NOTES=("${PREVIEW_NOTES[@]/确认安装后，将替换现有方案并生成新节点。/沿用现有的 UUID、密钥、落地和出口设置。}")
     if [[ $new == reality-hy2 && $old == reality-raw && $(jq -r '.reality.self // 0' "$STATE") != 1 ]]; then note_add 'REALITY 会改用你自己的域名，旧 REALITY 链接需要更新。'

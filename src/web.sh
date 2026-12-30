@@ -2,7 +2,7 @@
 
 # Pages live in web/ of the repository. Add one by adding its name here and a file there.
 readonly WEB_REPO=https://raw.githubusercontent.com/WhiteMitty/xray-manager
-readonly WEB_BRANCHES='main hy2'
+readonly WEB_BRANCHES='main'
 readonly -a WEB_PAGES=(cat drive search)
 readonly WEB_MAX_FILE=20971520 WEB_MAX_TOTAL=52428800 WEB_MAX_COUNT=2000
 WEB_ERR='' WEB_STAMP='' WEB_SEED=''
@@ -54,6 +54,14 @@ choose_self_site() {
 
 web_page() { st '.site.page // "cat"'; }
 
+# Browsers need the port as soon as it is not 443.
+web_url() {
+    local port
+    port=$(st .reality.port)
+    printf 'https://%s' "$(st .hy2.domain)"
+    [[ $port == 443 ]] || printf ':%s' "$port"
+}
+
 web_live_dir() { printf '%s/%s' "$WEB_DIR" "$(web_page)"; }
 
 web_stage_dir() { printf '%s/web-%s' "$STAGE" "$1"; }
@@ -83,7 +91,9 @@ web_raw_url() {
 
 web_copy_folder() {
     local from=${1%/} to=$2 count bytes
+    from=${from:-/}
     [[ -f $from/index.html ]] || { WEB_ERR='文件夹里没有 index.html'; return 1; }
+    [[ ! -L $from/index.html ]] || { WEB_ERR='index.html 是链接，请换成文件本身'; return 1; }
     # Hidden files and links stay behind: the folder becomes public.
     count=$(cd "$from" && find . -mindepth 1 -name '.*' -prune -o -type f -printf x | wc -c) &&
         bytes=$(cd "$from" && find . -mindepth 1 -name '.*' -prune -o -type f -printf '%s\n' | awk '{s += $1} END {printf "%d", s}') ||
@@ -108,15 +118,15 @@ web_vary() {
         sum=$(printf '%s:%s' "$WEB_SEED" "$i" | sha256sum) || return 1
         printf '%s\n%s\n' "${opts[0]}" "${opts[$(( 16#${sum:0:7} % ${#opts[@]} ))]}" >> "$map"
     done < <(grep -E '^[[:space:]]*<!-- vary: .* -->[[:space:]]*$' "$file" || true)
-    [[ -s $map ]] || return 0
+    (( i )) || return 0
     # One pass from left to right, so that a stand-in is never replaced again.
-    LC_ALL=C awk 'NR == FNR {if (FNR % 2) from[++n]=$0; else to[n]=$0; next}
-        /^[ \t]*<!-- vary: .* -->[ \t]*$/ {next}
+    LC_ALL=C awk 'FILENAME == ARGV[1] {if (FNR % 2) from[++n]=$0; else to[n]=$0; next}
+        /^[ \t]*<!-- vary: .* -->[ \t\r]*$/ {next}
         {
             out=""
             while (1) {
                 best=0
-                for (i=1; i<=n; i++) {p=index($0, from[i]); if (p && (!best || p < best)) {best=p; k=i}}
+                for (i=1; i<=n; i++) {p=index($0, from[i]); if (p && (!best || p < best || (p == best && length(from[i]) > length(from[k])))) {best=p; k=i}}
                 if (!best) break
                 out=out substr($0, 1, best - 1) to[k]; $0=substr($0, best + length(from[k]))
             }
@@ -165,18 +175,33 @@ web_prepare() {
         if [[ -n $stamp && $(web_stamp_of "$dir") == "$stamp" ]]; then return 0; fi
         rm -rf -- "$dir" || return 1
     fi
-    if web_index_ok "$WEB_DIR/$page/index.html"; then
-        # Another page of the user's own took the place of this one, for example before going back.
-        if [[ $page == own && -n $stamp && $(web_stamp_of "$WEB_DIR/own") != "$stamp" ]]; then
-            if web_stage own "$source"; then web_remember
-            else ui_warn "没有找到原来的网页（$WEB_ERR），继续使用现有网页。"; fi
+    if ! web_index_ok "$WEB_DIR/$page/index.html"; then
+        if web_stage "$page" "$source"; then web_remember; return; fi
+    elif [[ $page != own ]]; then
+        # Settings made from scratch have no seed yet. Take over the one this page was made with.
+        if [[ -z $(st .site.seed) ]]; then
+            WEB_SEED=$(jq -r '.site.seed // ""' "$STATE" 2>/dev/null) || WEB_SEED=''
+            if [[ -n $WEB_SEED ]]; then WEB_STAMP=$(web_stamp_of "$WEB_DIR/$page") && web_remember || return 1; fi
         fi
         return 0
+    else
+        # Going back may find another page of the user's own in this place. Without a stamp nobody has read
+        # the source yet: it was just named on the command line or in a migration text.
+        if [[ -n $stamp && $(web_stamp_of "$WEB_DIR/own") == "$stamp" ]]; then return 0; fi
+        if web_stage own "$source"; then web_remember; return; fi
+        if [[ -n $stamp ]] || web_source_installed; then
+            ui_warn "没有找到原来的网页（$WEB_ERR），继续使用现有网页。"
+            WEB_STAMP=$(web_stamp_of "$WEB_DIR/own") && web_remember; return
+        fi
     fi
-    web_stage "$page" "$source" || {
-        die "伪装网页「$(web_page_label "$page")」不可用：$WEB_ERR。" '请在「伪装网页」换一个，或使用自己的 HTML。'; return 1;
-    }
-    web_remember
+    die "伪装网页「$(web_page_label "$page")」不可用：$WEB_ERR。" '请在「伪装网页」换一个，或使用自己的 HTML。'
+    return 1
+}
+
+# The page in use came from the same place as the chosen one.
+web_source_installed() {
+    [[ -f $WEB_DIR/own/index.html ]] &&
+        jq -e --arg s "$(st .site.source)" '.site.page == "own" and .site.source == $s' "$STATE" >/dev/null 2>&1
 }
 
 web_remember() { st_filter --arg h "$WEB_STAMP" --arg seed "$WEB_SEED" '.site += {stamp: $h, seed: $seed}'; }
@@ -203,14 +228,13 @@ nginx_http_ready() {
 }
 
 render_nginx_site() {
-    local domain live port version h2_listen='' h2_line='' alt='' target
-    domain=$(st .hy2.domain) port=$(st .reality.port)
+    local domain live version h2_listen='' h2_line='' alt=''
+    domain=$(st .hy2.domain)
     live=$(cert_live_dir "$domain")
     version=$(nginx_banner_version "$(LC_ALL=C timeout -k 2 5 nginx -v 2>&1)") || version=0
     if ver_ge "${version%%[-+~]*}" 1.25.1; then h2_line='        http2 on;'; else h2_listen=' http2'; fi
     # Tell browsers about HTTP/3, which Hysteria 2 answers with this same site.
     if scheme_has_hy2 "$(scheme)" && ! hy2_obfs_on; then alt="        add_header Alt-Svc 'h3=\":$(st .hy2.port)\"; ma=86400' always;"; fi
-    target=$domain; [[ $port == 443 ]] || target+=:$port
     cat <<EOT
 
 http {
@@ -284,7 +308,7 @@ EOT
         cat <<EOT
         server_name $domain;
         location ^~ /.well-known/acme-challenge/ { root $CERT_DIR/webroot; default_type text/plain; }
-        location / { return 301 https://$target\$request_uri; }
+        location / { return 301 $(web_url)\$request_uri; }
     }
 EOT
     fi

@@ -40,9 +40,11 @@ Xray Manager v$SCRIPT_VERSION
   --import 文件        读取迁移文本并重建节点。加 --yes 时跳过预览
   --nodes              查看分享链接。加 --yes 或重定向输出时列出全部链接
   --uninstall          卸载托管组件和配置
+                       加 --yes 时保留域名证书，加 --force 时一起删除
   -y, --yes            跳过确认，须同时指定操作（如 --install）
                        覆盖已有安装还需 --force
-  --force              仅限安装和导入，跳过确认并允许覆盖已有安装
+  --force              跳过确认。用于安装和导入时允许覆盖已有安装，
+                       用于卸载时同时删除域名证书
   -V, --version        显示脚本版本
   -h, --help           显示帮助
 EOF
@@ -120,6 +122,9 @@ parse_args() {
     fi
     case $CLI_SCHEME in
         hy2|reality-hy2)
+            if [ "$ASSUME_YES" != 1 ] && [ -n "$CLI_DOMAIN$CLI_PAGE" ]; then
+                printf '%s\n' '--domain 和 --page 须与 --yes 同用。手动安装时，请在预览页填写。' >&2; return 1
+            fi
             if [ "$ASSUME_YES" = 1 ] && [ -z "$CLI_DOMAIN" ]; then
                 printf '%s\n' '这个方案需要域名，请加上 --domain 你的域名。' >&2; return 1
             fi ;;
@@ -147,8 +152,10 @@ parse_args() {
         esac
         ACTION=install
     fi
-    if [ "$FORCE" = 1 ] && [ "$ACTION" != install ] && [ "$ACTION" != import ]; then
-        printf '%s\n' '--force 仅用于安装和导入。其他操作跳过确认请用 --yes。' >&2; return 1
+    if [ "$FORCE" = 1 ]; then
+        case $ACTION in install|import|uninstall) ;; *)
+            printf '%s\n' '--force 仅用于安装、导入和卸载。其他操作跳过确认请用 --yes。' >&2; return 1 ;;
+        esac
     fi
     if [ "$ASSUME_YES" = 1 ] && [ "$ACTION" = menu ]; then
         printf '%s\n' '--yes 须同时指定操作，例如 --install、--update 或 --uninstall。' >&2; return 1

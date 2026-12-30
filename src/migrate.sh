@@ -14,7 +14,7 @@ readonly MG_SPEC='基本|方案|.scheme|scheme|all
 基本|BBR|.bbr|bool|all
 基本|防火墙|.firewall|enum:auto=自动放行;off=手动放行|all
 基本|Xray 版本|.core.xray|version|xray
-基本|SS-Rust 版本|.core.ss|version|ss
+基本|SS-Rust 版本|.core.ss|ssversion|ss
 REALITY|端口|.reality.port|port|reality
 REALITY|SNI|.reality.sni|domain|reality
 REALITY|偷自己|.reality.self|bool|self
@@ -40,8 +40,8 @@ VLESS-ENC|握手方式|.enc.rtt|enum:1rtt=1-RTT;0rtt=0-RTT|enc
 VLESS-ENC|外观|.enc.shape|enum:random=random;xorpub=xorpub;native=native|enc
 VLESS-ENC|票据有效期|.enc.ticket|ticket|enc
 VLESS-ENC|填充|.enc.pad|enum:off=关;gentle=轻度;aggressive=强;custom=自定义|enc
-VLESS-ENC|客户端填充|.enc.pad_client|padding|encpad
-VLESS-ENC|服务端填充|.enc.pad_server|padding|encpad
+VLESS-ENC|客户端填充|.enc.pad_client|padding|encpadc
+VLESS-ENC|服务端填充|.enc.pad_server|padding|encpads
 VLESS-ENC|私钥|.enc.server_key|enckey|enc
 VLESS-ENC|公钥|.enc.client_key|enckey|enc
 SS2022|端口|.ss.port|port|ss
@@ -51,9 +51,13 @@ Hysteria 2|端口|.hy2.port|port|hy2
 Hysteria 2|域名|.hy2.domain|domain|hy2
 Hysteria 2|证书验证|.hy2.verify|enum:http=HTTP;dns=Cloudflare API|hy2
 Hysteria 2|CF Token|.hy2.cf_token|secret|dns
-Hysteria 2|Salamander|.hy2.obfs|bool|hy2
+Hysteria 2|Salamander|.hy2.obfs|bool|never
+Hysteria 2|混淆|.hy2.obfs|enum:0=关;1=Salamander;2=Gecko|hy2
 Hysteria 2|混淆密码|.hy2.obfs_password|secret|obfs
-Hysteria 2|拥塞控制|.hy2.cc|enum:auto=自动;bbr=固定 BBR;bbr-fast=BBR 激进|hy2
+Hysteria 2|拥塞控制|.hy2.cc|enum:auto=自动;brutal-flat=Brutal 限速;bbr=固定 BBR;bbr-fast=BBR 激进|hy2
+Hysteria 2|ECH|.hy2.ech|bool|ech
+Hysteria 2|ECH 域名|.hy2.ech_name|domain|ech
+Hysteria 2|ECH 密钥|.hy2.ech_key|echkey|ech
 Hysteria 2|伪装响应|.hy2.masq|enum:404=返回 404;site=伪装网页;proxy=转发网站|hy2only
 Hysteria 2|转发网址|.hy2.masq_url|secret|masqurl
 域名证书|域名|.hy2.domain|domain|self
@@ -87,7 +91,7 @@ mg_table() {
 mg_known() {
     [[ -z ${MG_TYPE["$1/$2"]+x} ]] || return 0
     case $1 in
-        用户) [[ $2 == '直出 UUID' || $2 =~ ^UUID[1-9][0-9]{0,8}$ || $2 =~ ^落地[1-9][0-9]{0,8}\ (UUID|端口|密码)$ || $2 =~ ^内网[1-9][0-9]{0,8}\ UUID$ ]] ;;
+        用户) [[ $2 == '直出 UUID' || $2 == '直出 密码' || $2 =~ ^UUID[1-9][0-9]{0,8}(\ 密码)?$ || $2 =~ ^落地[1-9][0-9]{0,8}\ (UUID|端口|密码)$ || $2 =~ ^内网[1-9][0-9]{0,8}\ (UUID|密码)$ ]] ;;
         落地) [[ $2 =~ ^落地[1-9][0-9]{0,8}\ 链接$ ]] ;;
         反向代理) [[ $2 =~ ^内网[1-9][0-9]{0,8}\ (名称|隧道|访问|范围|映射)$ ]] ;;
         *) return 1 ;;
@@ -117,11 +121,13 @@ mg_wanted() {
         split) scheme_is_split "$s" ;;
         enc) needs_enc_keys ;;
         encport) scheme_has_enc_inbound "$s" ;;
-        encpad) needs_enc_keys && [[ $(st .enc.pad) == custom ]] ;;
+        encpadc) needs_enc_keys && [[ $(st .enc.pad) == custom && -n $(st .enc.pad_client) ]] ;;
+        encpads) needs_enc_keys && [[ $(st .enc.pad) == custom && -n $(st .enc.pad_server) ]] ;;
         hy2) scheme_has_hy2 "$s" ;;
         hy2only) [[ $s == hy2 ]] ;;
         dns) scheme_has_hy2 "$s" && [[ -n $(st .hy2.cf_token) ]] ;;
         obfs) scheme_has_hy2 "$s" && [[ -n $(st .hy2.obfs_password) ]] ;;
+        ech) scheme_has_hy2 "$s" && hy2_ech_on ;;
         masqurl) [[ $s == hy2 && -n $(st .hy2.masq_url) ]] ;;
         web) web_on ;;
         own) web_on && [[ $(web_page) == own ]] ;;
@@ -135,11 +141,12 @@ mg_section() { printf '\n[ %s ]\n' "$1"; }
 
 # Colons line up whatever the label is made of: a Chinese character takes two columns.
 # Long values are broken here rather than by the terminal, and go on below their own start.
+# One with a space stays whole: reading it back trims both ends of every line.
 mg_row() {
     local label=$1 value=$2 w indent
     str_width "$label" w
     printf '%s%*s : ' "$label" $(( MG_LABEL_W > w ? MG_LABEL_W - w : 0 )) ''
-    if [[ $value == *[!\ -~]* ]] || (( ${#value} <= MG_VALUE_W )); then printf '%s\n' "$value"; return 0; fi
+    if [[ $value == *[!!-~]* ]] || (( ${#value} <= MG_VALUE_W )); then printf '%s\n' "$value"; return 0; fi
     printf -v indent '%*s' $(( MG_LABEL_W + 3 )) ''
     printf '%s\n' "${value:0:MG_VALUE_W}"
     value=${value:MG_VALUE_W}
@@ -200,17 +207,22 @@ mg_write_body() {
 
 # In the order of the subscription, which the links keep after a restore.
 mg_write_users() {
-    local name id out port tag link rows
-    rows=$(jq -r '.users[] | [.name, .out, (.port // 0), .id // ""] | @tsv' "$DRAFT") || return 1
+    local name id out port tag link rows label pass own=0
+    if scheme_has_hy2 "$(scheme)"; then own=1; hy2_own_auth || own=2; fi
+    rows=$(jq -r '.users[] | [.name, .out, (.port // 0), .id // "", .pass // ""] | @tsv' "$DRAFT") || return 1
     if [[ $(scheme) != ss || $rows == *$'\n'* ]]; then mg_section 用户; fi
-    while IFS=$'\t' read -r name out port id; do
+    while IFS=$'\t' read -r name out port id pass; do
         if (( port > 0 )); then
             mg_row "落地${out#landing} 端口" "$port"
             mg_row "落地${out#landing} 密码" "$id"
         elif [[ $(scheme) == ss ]]; then continue
-        elif [[ $name == direct ]]; then mg_row '直出 UUID' "$id"
-        elif [[ $out == direct ]]; then mg_row "UUID${name#uuid}" "$id"
-        else mg_row "$(landing_label "$out") UUID" "$id"; fi
+        else
+            if [[ $name == direct ]]; then label=直出; mg_row '直出 UUID' "$id"
+            elif [[ $out == direct ]]; then label=UUID${name#uuid}; mg_row "$label" "$id"
+            else label=$(landing_label "$out"); mg_row "$label UUID" "$id"; fi
+            (( own < 2 )) || pass=$id
+            if (( own )) && [[ -n $pass ]]; then mg_row "$label 密码" "$pass"; fi
+        fi
     done <<< "$rows"
     # Names in landing links may hold any character. Encoded, they survive every copy.
     mg_write_landings && mg_write_homes
@@ -341,11 +353,13 @@ mg_store() {
         ipv4) valid_ipv4 "$v" && printf '%s' "$v" ;;
         ipv6) valid_ipv6 "$v" && printf '%s' "$v" ;;
         version) [[ $v =~ ^(latest|v[0-9]+\.[0-9]+\.[0-9]+)$ ]] && printf '%s' "$v" ;;
+        ssversion) { [[ $v == latest ]] || { [[ $v == v* ]] && valid_ss_version "${v#v}"; }; } && printf '%s' "$v" ;;
         key:*) valid_raw_key "$v" "${type#key:}" && printf '%s' "$v" ;;
         enckey) { valid_raw_key "$v" 32 || valid_raw_key "$v" 64 || valid_raw_key "$v" 1184; } && printf '%s' "$v" ;;
         ticket) valid_enc_ticket "${v%s}" && printf '%s' "$v" ;;
         padding) valid_padding "$v" && printf '%s' "$v" ;;
         path) [[ $v =~ ^/[A-Za-z0-9._/-]{0,63}$ ]] && printf '%s' "$v" ;;
+        echkey) valid_ech_key "$v" && printf '%s' "$v" ;;
         secret) [[ $v != *[!!-~]* && ${#v} -le 512 ]] && printf '%s' "$v" ;;
         *) valid_text_value "$v" && printf '%s' "$v" ;;
     esac
@@ -380,7 +394,10 @@ mg_set_homes() {
         [[ ${MG_VAL["反向代理/$l 隧道"]:-} =~ $VLESS_UUID_RE ]] || { MG_ERR="[反向代理] $l 隧道无效"; return 1; }
         [[ -n ${MG_VAL["用户/$l UUID"]:-} ]] || { MG_ERR="缺少$l 的用户"; return 1; }
         access=$(mg_store "enum:$MG_ACCESS" "${MG_VAL["反向代理/$l 访问"]:-}") || { MG_ERR="[反向代理] $l 访问无效"; return 1; }
-        nets=$(mg_store list "${MG_VAL["反向代理/$l 范围"]:-无}") || return 1
+        nets=${MG_VAL["反向代理/$l 范围"]:-无}; [[ $nets != 无 ]] || nets=''
+        read_home_nets "$nets" || { MG_ERR="[反向代理] $l 范围无效：$HOME_NET_BAD"; return 1; }
+        nets=$HOME_NETS
+        [[ $access != @(lan|both) || $nets != '[]' ]] || { MG_ERR="[反向代理] $l 还没有填写内网范围"; return 1; }
         maps='[]'; list=()
         [[ ${MG_VAL["反向代理/$l 映射"]:-无} == 无 ]] || IFS=, read -r -a list <<< "${MG_VAL["反向代理/$l 映射"]}"
         for one in "${list[@]}"; do
@@ -390,34 +407,42 @@ mg_set_homes() {
             fi
             maps=$(jq -c --argjson p "$(( 10#$port ))" --arg n "${net/+/,}" --arg h "$host" --argjson to "$to" '. + [{port:$p, net:$n, host:$h, to:$to}]' <<< "$maps") || return 1
         done
-        jq -cn --arg t "home$n" --arg name "${MG_VAL[$key]}" --arg key "${MG_VAL["反向代理/$l 隧道"]}" --arg a "$access" --argjson nets "$nets" --argjson maps "$maps" \
+        jq -cn --arg t "home$n" --arg name "${MG_VAL[$key]}" --rawfile key <(printf '%s' "${MG_VAL["反向代理/$l 隧道"]}") --arg a "$access" --argjson nets "$nets" --argjson maps "$maps" \
             '{tag:$t, name:$name, key:$key, access:$a, nets:$nets, maps:$maps}' >> "$homes" || return 1
     done
     [[ ! -s $homes ]] || st_filter --slurpfile h "$homes" '.homes = $h'
 }
 
 mg_set_users() {
-    local key label id n tag users=$STAGE/mg-users.ndjson landings=$STAGE/mg-landings.ndjson
+    local s key label id n tag users=$STAGE/mg-users.ndjson landings=$STAGE/mg-landings.ndjson
     local -A row=() have_link=()
     : > "$users"; : > "$landings"
+    s=$(scheme)
     for key in "${MG_KEYS[@]}"; do
         label=${key#*/}
+        # Only SS2022 has an entrance of its own for each landing. The scheme may have been edited by hand.
+        if [[ $key == 用户/* ]]; then
+            if [[ $s == ss ]]; then [[ $label == 落地*\ @(端口|密码) ]]; else [[ $label != *\ 端口 ]]; fi ||
+                { MG_ERR="[用户] $label 与方案 $s 不符"; return 1; }
+        fi
+        [[ $key != 用户/* || $label != *' 密码' || $(scheme) == ss ]] || valid_hy2_password "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
         case $key in
+            用户/内网*' 密码'|用户/UUID*' 密码') continue ;;
             '用户/直出 UUID') valid_vless_id "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
-                jq -cn --arg id "${MG_VAL[$key]}" '{name:"direct", id:$id, out:"direct"}' >> "$users" ;;
+                jq -cn --rawfile id <(printf '%s' "${MG_VAL[$key]}") '{name:"direct", id:$id, out:"direct"}' >> "$users" ;;
             用户/UUID*) valid_vless_id "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
-                jq -cn --arg id "${MG_VAL[$key]}" --arg n "uuid${label#UUID}" '{name:$n, id:$id, out:"direct"}' >> "$users" ;;
+                jq -cn --rawfile id <(printf '%s' "${MG_VAL[$key]}") --arg n "uuid${label#UUID}" '{name:$n, id:$id, out:"direct"}' >> "$users" ;;
             用户/内网*) valid_vless_id "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
                 n=${label#内网}; n=${n%% *}
                 [[ -n ${MG_VAL["反向代理/内网$n 名称"]:-} ]] || { MG_ERR="缺少内网$n 的设置"; return 1; }
-                jq -cn --arg id "${MG_VAL[$key]}" --arg t "home$n" '{name:$t, id:$id, out:$t}' >> "$users" ;;
+                jq -cn --rawfile id <(printf '%s' "${MG_VAL[$key]}") --arg t "home$n" '{name:$t, id:$id, out:$t}' >> "$users" ;;
             用户/落地*)
                 n=${label#落地}; n=${n%% *}
                 case $label in
                     *' UUID') valid_vless_id "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
-                        jq -cn --arg id "${MG_VAL[$key]}" --arg t "landing$n" '{name:$t, id:$id, out:$t}' >> "$users" ;;
+                        jq -cn --rawfile id <(printf '%s' "${MG_VAL[$key]}") --arg t "landing$n" '{name:$t, id:$id, out:$t}' >> "$users" ;;
                     *' 端口') valid_port "${MG_VAL[$key]}" || { MG_ERR="[用户] $label 无效"; return 1; }
-                        jq -cn --arg id "${MG_VAL["用户/落地$n 密码"]:-}" --arg t "landing$n" --argjson p "$(( 10#${MG_VAL[$key]} ))" '{name:$t, id:$id, out:$t, port:$p}' >> "$users" ;;
+                        jq -cn --rawfile id <(printf '%s' "${MG_VAL["用户/落地$n 密码"]:-}") --arg t "landing$n" --argjson p "$(( 10#${MG_VAL[$key]} ))" '{name:$t, id:$id, out:$t, port:$p}' >> "$users" ;;
                     *) continue ;;
                 esac
                 row[$n]=1 ;;
@@ -436,7 +461,16 @@ mg_set_users() {
         # Its direct entrance has no row of its own.
         { echo '{"name":"direct","id":"","out":"direct"}'; cat -- "$users"; } > "$users.all" && mv -f -- "$users.all" "$users" || return 1
     elif [[ -z ${MG_VAL['用户/直出 UUID']:-} ]]; then MG_ERR='缺少直出 UUID'; return 1; fi
-    st_filter --slurpfile u "$users" --slurpfile l "$landings" '.users = $u | .landings = $l'
+    st_filter --slurpfile u "$users" --slurpfile l "$landings" '.users = $u | .landings = $l' || return 1
+    scheme_has_hy2 "$(scheme)" || return 0
+    # In a text of an earlier version the UUID is the password. Keeping it keeps the links.
+    st_filter '.users |= map(.pass = .id)' || return 1
+    for key in "${MG_KEYS[@]}"; do
+        [[ $key == 用户/*' 密码' ]] || continue
+        label=${key#用户/}; label=${label% 密码}
+        case $label in 直出) tag=direct ;; UUID*) tag=uuid${label#UUID} ;; 落地*) tag=landing${label#落地} ;; *) tag=home${label#内网} ;; esac
+        st_filter --arg t "$tag" --rawfile v <(printf '%s' "${MG_VAL[$key]}") '(.users[] | select(.name == $t) | .pass) = $v' || return 1
+    done
 }
 
 # Turn the text into a draft. What it does not mention keeps the default of a new installation.
@@ -451,10 +485,11 @@ mg_build_draft() {
         [[ -n ${MG_PATH[$key]:-} && ${MG_PATH[$key]} != - ]] || continue
         type=${MG_TYPE[$key]}
         value=$(mg_store "$type" "${MG_VAL[$key]}") || { MG_ERR="[${key%%/*}] ${key#*/} 的内容不完整或格式不对"; return 1; }
-        case $type in bool|deny|port|number|numbers|limits|list|json) ;; *) value=$(jq -cn --arg v "$value" '$v') || return 1 ;; esac
+        case $type in bool|deny|port|number|numbers|limits|list|json) ;; *) value=$(printf '%s' "$value" | jq -Rs .) || return 1 ;; esac
         printf '{"p":"%s","v":%s}\n' "${MG_PATH[$key]#.}" "$value" >> "$patch"
     done
     st_filter --slurpfile rows "$patch" 'reduce $rows[] as $r (.; setpath($r.p | split("."); $r.v))
+        | (if (.hy2.obfs? | type) == "string" then .hy2.obfs |= tonumber else . end)
         | .name_initialized = 1 | .reality.sni_auto = 0 | .reality.short_id = (.reality.short_ids[0]? // "")' || return 1
     if scheme_has_ss "$s"; then
         value=$(ss_key_bytes "$(st .ss.method)") && valid_ss_password "$(st .ss.password)" "$value" saved || { MG_ERR='[SS2022] 密码长度或格式不对'; return 1; }
@@ -463,7 +498,7 @@ mg_build_draft() {
     mg_set_users || return 1
     mg_set_homes || return 1
     mg_set_net || return 1
-    if web_on && [[ $(web_page) == own && $(st .site.source) != https://* && ! -e $(st .site.source) ]]; then
+    if web_on && [[ $(web_page) == own && $(st .site.source) != https://* && ! -e $(st .site.source) ]] && ! web_source_installed; then
         note_add "本机没有 $(st .site.source)，先用猫咪网站。传上来后可在「伪装网页」换回。"
         st_filter '.site = {page:"cat", source:"", stamp:""}' || return 1
     fi
@@ -576,7 +611,7 @@ mg_load() {
 }
 
 mg_edit_import() {
-    local STATE=$STAGE/editor-state.json SNI_POOL_FILE=$STAGE/editor-pool.txt domain
+    local STATE=$STAGE/editor-state.json SNI_POOL_FILE=$STAGE/editor-pool.txt domain note
     sni_stage_begin
     MODE=new
     [[ -z $CLI_CORE_TAG ]] || MG_VAL['基本/Xray 版本']=$CLI_CORE_TAG
@@ -586,7 +621,11 @@ mg_edit_import() {
         domain_check "$domain"
         case $DOMAIN_STATE in ok) ;; unknown) note_add "请确认 $domain 已解析到本机。" ;; *) note_add "$domain：$DOMAIN_NOTE。请先在 Cloudflare 改好记录。" ;; esac
     fi
-    (( ! ASSUME_YES )) || return 0
+    if (( ASSUME_YES )); then
+        # Without the preview page nobody would see these.
+        for note in "${PREVIEW_NOTES[@]}"; do ui_note "$note"; done
+        return 0
+    fi
     preview_loop
     [[ $PREVIEW_RESULT == 0 ]] || exit "$RC_QUIET"
 }

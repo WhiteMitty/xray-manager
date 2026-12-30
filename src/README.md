@@ -8,7 +8,7 @@
 | `sni-pool.sh` | 伪装站点候选列表 |
 | `sites.sh` | 伪装站点的检测、测速和选择 |
 | `reality.sh` | REALITY、XHTTP、ML-DSA-65、shortID、限速、自检 |
-| `hysteria.sh` | Hysteria 2：Salamander、伪装响应、拥塞控制、链接参数 |
+| `hysteria.sh` | Hysteria 2：认证密码、混淆（Salamander、Gecko）、ECH、伪装响应、拥塞控制、链接参数 |
 | `cert.sh` | 域名解析检查、真证书申请和自动续期 |
 | `web.sh` | 伪装网页（模板和自己的 HTML），REALITY 偷自己 |
 | `enc.sh` | VLESS-ENC |
@@ -16,7 +16,7 @@
 | `landing.sh` | 落地链接解析和编辑 |
 | `reverse.sh` | 反向代理：内网机器、端口映射、内网端配置、连接检测 |
 | `egress.sh` | 出口、出站 IP、屏蔽域名 |
-| `identity.sh` | UUID |
+| `identity.sh` | UUID、HY2 附加身份 |
 | `schemes.sh` | 安装方案 |
 | `edit.sh` | 修改配置的页面和应用前预览 |
 | `state.sh` | 配置的读取、保存和草稿 |

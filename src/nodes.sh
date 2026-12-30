@@ -151,15 +151,16 @@ render_nodes() {
     fi
 
     if scheme_has_hy2 "$s"; then
-        local query
+        local query hy_rows
         port=$(st .hy2.port)
         query=$(hy2_link_query)
-        while IFS=$'\t' read -r user_port name outtag id; do
-            [[ $user_port == 0 ]] || continue
+        # Entries of a map-only home stay without a link, as above.
+        hy_rows=$(jq -r '[(.homes // [])[] | select(.access == "map") | .tag] as $hidden | '"$JQ_HY2_AUTH"'select(.out as $o | $hidden | index($o) | not) | [.name, .out, (.auth | @uri)] | @tsv' "$DRAFT") || return 1
+        while IFS=$'\t' read -r name outtag id; do
             label=$(node_label HY2 "$outtag" "$name" "$node_prefix")
             link="hysteria2://$id@$hu:$port/?$query#$(url_encode "$label")"
             node_add_with_v6 "$label" "$link" "$host" "$port" "$v6" || return 1
-        done <<< "$rows"
+        done <<< "$hy_rows"
     fi
 
     if scheme_has_enc_inbound "$s"; then
@@ -225,7 +226,7 @@ render_info() {
         printf '\n出站    %s\n' "$(outbound_label "$(st .outbound)")"
         printf '直出限制  %s\n' "$(egress_label)"
         if scheme_has_reality "$s"; then
-            if self_site_on; then printf '网站    https://%s（%s），REALITY 偷自己\n' "$(st .hy2.domain)" "$(web_page_label "$(web_page)")"; fi
+            if self_site_on; then printf '网站    %s（%s），REALITY 偷自己\n' "$(web_url)" "$(web_page_label "$(web_page)")"; fi
             if [[ $(st .reality.guard) == nginx ]]; then printf '防护    Nginx SNI 过滤\n'
             else printf '防护    Xray 内置 SNI 过滤\n'; fi
             limit_text | sed '1s/^/限速    /; 2,$s/^/        /'

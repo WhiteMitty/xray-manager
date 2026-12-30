@@ -110,7 +110,7 @@ item_help() {
         split) printf '%s。客户端需同时支持 IPv4 和 IPv6。' "$(split_label)" ;;
         domain) printf '%s\n%s' '域名须在 Cloudflare 解析到本机，代理状态为「仅 DNS」。' '安装时自动申请真证书，之后自动续期。' ;;
         site) printf '%s\n%s' '共用 443 时 REALITY 须偷自己：直接访问域名会看到这个网页。' '可选模板，也可以用自己的 HTML。' ;;
-        hy2) printf '%s' 'Salamander 混淆、伪装响应和拥塞控制。' ;;
+        hy2) printf '%s' '密码、混淆、伪装响应、拥塞控制和 ECH。' ;;
         ssm) printf '%s' '选择加密方式，填写固定密码或生成随机密码。' ;;
         encp) printf '%s' 'VLESS 加密的握手方式、认证方式、外观和填充。' ;;
         guard) printf '%s\n%s' '只允许指定伪装站点的 SNI。' '可用 Nginx 前置或 Xray 内置过滤。' ;;
@@ -278,7 +278,8 @@ links_will_change() {
             select(type == "array" and length > 0 and all(.[];
                 (.label | type == "string") and (.link | type == "string" and length > 0)))
             | map([.label, .link]) | sort;
-        def without_pqv: map(.[1] |= (split("&") | map(select(startswith("pqv=") | not)) | join("&"))) | sort;
+        # The name after # stays, wherever pqv stands in the query.
+        def without_pqv: map(.[1] |= (split("#") | .[0] |= (split("&") | map(select(startswith("pqv=") | not)) | join("&")) | join("#"))) | sort;
         select(($before | length) == 1) | [($before[0] | links), ($after | links)]
         | if .[0] == .[1] then 1 elif (.[0] | without_pqv) == (.[1] | without_pqv) then 3 else 0 end
     ' 2>>"$err") || return 2
@@ -304,9 +305,15 @@ read_item_fingerprints() {
             reverse) f='[.homes // []]' ;;
             xhttp) f='[.xhttp, (if .xhttp.enc == 1 then (.enc | del(.port, .server_key)) else null end)]' ;;
             split) f='[.xhttp]' ;;
-            domain) f='[.hy2.domain, .hy2.verify, .hy2.cf_token]' ;;
+            domain) f='[.hy2.domain, .hy2.verify, (if .hy2.verify == "dns" then .hy2.cf_token else null end)]' ;;
             site) f='[.site.page // "cat", .site.source // "", .site.stamp // ""]' ;;
-            hy2) f='[.hy2 | del(.port, .domain, .verify, .cf_token)?]' ;;
+            # What a switched off part has left behind does not count.
+            hy2) f='[.hy2.auth, .hy2.cc, (.hy2.obfs // 0),
+                        (if (.hy2.obfs // 0) != 0 then .hy2.obfs_password
+                         else [(if .hy2.ech == 1 then [.hy2.ech_name, .hy2.ech_key] else null end),
+                               (if .scheme == "hy2" then [.hy2.masq, (if .hy2.masq == "proxy" then .hy2.masq_url else null end)] else null end)] end),
+                        [.users[] | select((.pass // "") != "") as $u
+                        | $base[0].users[]? | select(.name == $u.name and (.pass // "") != "" and .pass != $u.pass) | .name]]' ;;
             ssm) f='[.ss.method, .ss.password, [.users[] | select((.port // 0) > 0) | .id]]' ;;
             encp) f='[.enc | del(.port, .server_key)]' ;;
             guard) f='[.reality.guard]' ;;
@@ -467,6 +474,10 @@ pc_build() {
             done
             if (( ! shown )); then
                 detail='参数已修改'
+                if [[ $key == hy2 ]]; then
+                    detail=$(jq -r --slurpfile base "$STAGE/pv-base.json" '$base[0].hy2 as $old
+                        | if (.hy2.obfs // 0) == 0 and .hy2.ech == 1 and .hy2.ech_key != $old.ech_key then "ECH 密钥会更换" else "密码已修改" end' "$DRAFT") || return 1
+                fi
                 if [[ $key == ssm ]]; then
                     detail=$(jq -r --slurpfile base "$STAGE/pv-base.json" '
                         $base[0] as $old | [
@@ -594,6 +605,7 @@ ask_port() {
         if [[ $__ap_p == 80 && $__ap_proto != udp ]] && cert_needs_port80; then ui_warn 'TCP 80 要留给证书验证。'; continue; fi
         # Only Hysteria 2 listens on UDP alone. It may share a number with a TCP inbound.
         __ap_rc=1; [[ $__ap_proto == udp ]] || { __ap_rc=0; port_in_draft "$__ap_p" || __ap_rc=$?; }
+        if (( __ap_rc == 1 )) && [[ $__ap_proto != tcp ]]; then __ap_rc=0; udp_in_draft "$__ap_p" "$__ap_proto" || __ap_rc=$?; fi
         case $__ap_rc in
             0) ui_warn "本方案已保留端口 $__ap_p。"; continue ;;
             2) die '无法读取草稿中的端口。'; return 1 ;;
@@ -775,7 +787,8 @@ sy_build() {
     if [[ $s != ss ]]; then
         SYS_KEYS+=(uuid)
         count=$(jq '[.users[] | select(.out == "direct")] | length' "$DRAFT")
-        tui_item "${#SYS_KEYS[@]}" 'UUID' "$count 个直出身份" '' '管理直出 UUID，或为已有落地入口指定 UUID。'
+        if [[ $s == hy2 ]]; then tui_item "${#SYS_KEYS[@]}" '附加身份' "$(( count - 1 )) 个" '' '多几个直出节点，各有自己的密码。'
+        else tui_item "${#SYS_KEYS[@]}" 'UUID' "$count 个直出身份" '' '管理直出 UUID，或为已有落地入口指定 UUID。'; fi
     fi
     if (( reality )); then
         SYS_KEYS+=(reality_pair)

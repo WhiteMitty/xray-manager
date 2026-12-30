@@ -77,7 +77,25 @@ set_primary_uuid() { write_custom_uuid primary "$1"; }
 
 add_custom_uuid() { write_custom_uuid add "$1"; }
 
+# Hysteria 2 alone has no use for the UUID itself, only for the user it names.
+edit_hy2_users() {
+    local c name
+    local -a extra=() opts=('新增身份|多一个直出节点，使用自己的密码')
+    mapfile -t extra < <(jq -r '.users[] | select(.out == "direct" and (.name | test("^uuid[0-9]+$"))) | .name' "$DRAFT")
+    for name in "${extra[@]}"; do opts+=("删除 ${name^^}|应用修改后，对应节点失效"); done
+    option_page c 0 '附加身份' '' "${opts[@]}"
+    [[ -n $c ]] || return 0
+    if (( c == 1 )); then
+        if add_custom_uuid "$(new_uuid)"; then TUI_MSG='已新增身份，密码在应用时生成。'; else TUI_MSG=$CREDENTIAL_ERR; fi
+        return 0
+    fi
+    name=${extra[c-2]}
+    ask_no "删除 ${name^^}？应用修改后，对应节点将失效。" || return 0
+    st_filter --arg n "$name" 'del(.users[] | select(.name == $n and .out == "direct"))'
+}
+
 edit_uuid() {
+    if [[ $(scheme) == hy2 ]]; then edit_hy2_users; return; fi
     local choice value title primary row name mode target=direct tag rows
     local -a actions=(add primary) targets=() landing_options=() extra=() opts=('新增 UUID|为本机直出添加身份，保留原身份' '修改主 UUID|指定主节点使用的 UUID')
     mapfile -t extra < <(jq -r '.users[] | select(.out == "direct" and (.name | test("^uuid[0-9]+$")))
@@ -92,6 +110,7 @@ edit_uuid() {
     if (( ${#targets[@]} )); then actions+=(landing); opts+=('修改落地入口 UUID|复用此入口的客户端身份'); fi
     local hint=''
     [[ $(scheme) != triple ]] || hint='REALITY 和 VLESS-ENC 共用直出 UUID。修改主 UUID 后，请更新这两个节点。'
+    [[ $(scheme) != reality-hy2 ]] || hint='UUID 只用于 REALITY 节点。HY2 节点使用自己的密码。'
     option_page choice 0 'UUID' "$hint" "${opts[@]}"
     [[ -n $choice ]] || return 0
     mode=${actions[choice-1]}

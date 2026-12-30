@@ -156,6 +156,9 @@ apply_draft() {
     if [[ -n $CLI_CORE_TAG ]] && needs_ss_rust; then
         ui_note "当前使用 SS-Rust。--core-version 只指定 Xray 版本。"
     fi
+    if self_site_on && selinux_enforcing; then
+        die 'SELinux 处于强制模式，用不了 Nginx，也就不能偷自己。' '请换成单独的 hy2，或让 REALITY 借用其他站点。'; return 1
+    fi
     plan_cores
     STEP_NO=0
     STEP_TOTAL=4
@@ -472,6 +475,7 @@ edit_install_draft() {
         cli_first=0
         MODE=modify
         load_state_draft
+        hy2_adopt_passwords
         PREVIEW_NOTES=()
         refresh_net_in_draft
         def=$(scheme_index "$(scheme)")
@@ -495,6 +499,7 @@ edit_install_draft() {
                 PORT_NOTE='' SNI_BEST_MS=0
                 sni_stage_begin
                 load_state_draft
+                hy2_adopt_passwords
                 PREVIEW_NOTES=()
                 refresh_net_in_draft
                 [[ -z $CLI_CORE_TAG ]] || st_sets .core.xray "$CLI_CORE_TAG"
@@ -540,7 +545,7 @@ show_install_result() {
     ui_rule
     ui_line "输入 ${C_KEY}zxray${C_RESET} 可打开主页。"
     ui_line '在「分享链接」中查看或复制链接。'
-    ! self_site_on || ui_line "用浏览器打开 https://$(st .hy2.domain) 可查看伪装网页。"
+    ! self_site_on || ui_line "用浏览器打开 $(web_url) 可查看伪装网页。"
 }
 
 show_modify_result() {
@@ -591,6 +596,8 @@ mt_build() {
     fi
     if jq -e '(.scheme | endswith("hy2")) or .reality.self == 1' "$STATE" >/dev/null 2>&1; then
         tui_item 7 '域名证书' '' '查看有效期，必要时重新申请'
+    fi
+    if jq -e '.scheme == "reality-hy2" or .reality.self == 1 or (.scheme == "hy2" and .hy2.masq == "site")' "$STATE" >/dev/null 2>&1; then
         tui_item 8 '更新网页' '' '重新获取伪装网页，不重启服务'
     fi
     tui_item 9 '更新脚本' '' '从 GitHub 获取最新版，不影响节点'
@@ -670,14 +677,17 @@ action_install_cli() {
         if [[ -n $CLI_PAGE && $s == hy2 ]]; then st_sets .hy2.masq site; fi
         if self_site_allowed "$s"; then st_set .reality.self 1; fi
         sync_self_site
-        if [[ -n ${CF_Token:-} ]]; then st_sets .hy2.verify dns; st_sets .hy2.cf_token "$CF_Token"; fi
+        if [[ -n ${CF_Token:-} ]]; then
+            valid_cf_token "$CF_Token" || { die '环境变量 CF_Token 的格式不正确。'; return 1; }
+            st_sets .hy2.verify dns; st_secret .hy2.cf_token "$CF_Token"
+        fi
     fi
     prepare_new_draft
     if scheme_has_reality "$s" && [[ -z $(st .reality.sni) ]]; then
         if (( CLI_MLDSA )); then die '候选列表里没有能用于 ML-DSA-65 的伪装站点。请编辑候选列表，或去掉 --mldsa65。'; else die '候选列表里没有可用的伪装站点。'; fi
         return 1
     fi
-    [[ -n $(st .net.host) ]] || { die '检测不到本机公网地址。'; return 1; }
+    [[ -n $(node_host) ]] || { die '检测不到本机公网地址。'; return 1; }
     apply_draft
     show_install_result
 }
