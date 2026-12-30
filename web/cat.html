@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>窗台上的猫</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{font:16px/1.7 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:#3b3a4a;background:#f4efe6}
+main{max-width:960px;margin:0 auto;padding:40px 20px 56px}
+h1{font-size:30px;line-height:1.3;letter-spacing:.02em}
+header p{color:#77728a;margin-top:4px}
+.room{display:block;width:100%;height:auto;margin:24px 0 32px;border-radius:18px}
+ul{list-style:none;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:18px 24px}
+li{border-top:2px solid #d9cfbd;padding-top:10px}
+li b{display:block;font-size:17px}
+li span{color:#77728a;font-size:14px}
+.cat{cursor:pointer}
+.say{opacity:0;transition:opacity .2s}
+.cat.on .say{opacity:1}
+.tail{animation:wag 3.2s ease-in-out infinite alternate;transform-box:fill-box}
+.eyes{animation:blink 5s infinite;transform-box:fill-box;transform-origin:center}
+.slow{animation-delay:1.7s}
+.breath{animation:breath 3.6s ease-in-out infinite alternate;transform-box:fill-box;transform-origin:bottom}
+.ball{animation:roll 3.2s ease-in-out infinite alternate}
+@keyframes wag{from{transform:rotate(-5deg)}to{transform:rotate(9deg)}}
+@keyframes blink{0%,94%,100%{transform:scaleY(1)}97%{transform:scaleY(.08)}}
+@keyframes breath{to{transform:scaleY(1.035)}}
+@keyframes roll{to{transform:translateX(12px)}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+footer{margin-top:40px;color:#8d879c;font-size:14px}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>窗台上的猫</h1>
+<p>家里的五只小猫，点一下会叫。</p>
+</header>
+
+<svg class="room" viewBox="0 0 920 460" role="img" aria-label="窗台边的五只小猫">
+<defs>
+<g id="face"><ellipse cx="-13" cy="0" rx="4.6" ry="5.8"/><ellipse cx="13" cy="0" rx="4.6" ry="5.8"/></g>
+<g id="glint" fill="#fff"><circle cx="-11.5" cy="-2" r="1.6"/><circle cx="14.5" cy="-2" r="1.6"/></g>
+<path id="mouth" d="M0 0v4M0 4q-5 6-10 1M0 4q5 6 10 1" fill="none" stroke-width="2" stroke-linecap="round"/>
+<path id="nose" d="M-4 0h8l-4 4.5z" stroke-linejoin="round"/>
+<path id="whisk" d="M-24 2l-20-4M-24 8l-20 3M24 2l20-4M24 8l20 3" fill="none" stroke-width="1.5" stroke-linecap="round"/>
+<path id="bubble" d="M-34-17h68a10 10 0 0 1 10 10v14a10 10 0 0 1-10 10H8l-8 9-8-9h-26a10 10 0 0 1-10-10V-7a10 10 0 0 1 10-10z" fill="#fff"/>
+</defs>
+
+<!-- room -->
+<rect width="920" height="460" fill="#2f4858"/>
+<rect x="230" y="36" width="460" height="238" rx="10" fill="#f6d9a8"/>
+<circle cx="585" cy="112" r="34" fill="#fff3d6"/>
+<path d="M230 226q70-58 140-14t130-20 190 30v52H230z" fill="#7fa48b"/>
+<path d="M230 252q110-40 220-10t240-14v46H230z" fill="#5c8672"/>
+<path d="M460 36v238M230 150h460" stroke="#efe7d8" stroke-width="10"/>
+<rect x="230" y="36" width="460" height="238" rx="10" fill="none" stroke="#efe7d8" stroke-width="14"/>
+<rect x="196" y="272" width="528" height="22" rx="6" fill="#efe7d8"/>
+<path d="M196 294h528v8H196z" fill="#243a47"/>
+<rect y="400" width="920" height="60" fill="#c98f5a"/>
+<path d="M0 400h920" stroke="#a8713f" stroke-width="5"/>
+<ellipse cx="470" cy="432" rx="230" ry="20" fill="#e9dcc3"/>
+
+<!-- 1 orange tabby, sitting on the sill -->
+<g class="cat" transform="translate(320 272)">
+<path class="tail" d="M34-10q44 4 38 44-3 18-17 14" fill="none" stroke="#d97b32" stroke-width="13" stroke-linecap="round" style="transform-origin:0 0"/>
+<path d="M-34 0q-6-62 34-66 40 4 34 66z" fill="#eb9142"/>
+<path d="M-14 0q-3-34 14-36 17 2 14 36z" fill="#fbe3c4"/>
+<path d="M-33-24l14 3M-32-38l13 5M33-24l-14 3M32-38l-13 5" stroke="#c96a24" stroke-width="5" stroke-linecap="round"/>
+<ellipse cx="-13" cy="-3" rx="13" ry="7" fill="#fbe3c4"/><ellipse cx="13" cy="-3" rx="13" ry="7" fill="#fbe3c4"/>
+<g transform="translate(0 -84)">
+<path d="M-32-8l-3-32 24 14M32-8l3-32-24 14" fill="#eb9142"/><path d="M-28-14l-2-16 13 9M28-14l2-16-13 9" fill="#f7b8a0"/>
+<ellipse rx="37" ry="30" fill="#eb9142"/><path d="M0-29v13M-10-27l3 11M10-27l-3 11" stroke="#c96a24" stroke-width="5" stroke-linecap="round"/>
+<ellipse cy="13" rx="17" ry="12" fill="#fbe3c4"/>
+<g class="eyes" fill="#33261c"><use href="#face"/><use href="#glint"/></g>
+<use href="#nose" y="7" fill="#d4695a"/><use href="#mouth" y="11" stroke="#8a4a24"/><use href="#whisk" y="4" stroke="#fbe3c4"/>
+</g>
+<g class="say" transform="translate(-52 -140)"><use href="#bubble"/><text y="6" text-anchor="middle" font-size="17" fill="#3b3a4a">喵！</text></g>
+</g>
+
+<!-- 2 grey loaf, asleep on the sill -->
+<g class="cat" transform="translate(560 272)">
+<g class="breath"><path d="M-78 0q-8-56 58-58h30q62 2 58 58z" fill="#8f9bab"/><path d="M-10-57q8 14 0 24M10-58q8 14 0 24M30-55q8 13 0 22" fill="none" stroke="#748194" stroke-width="5" stroke-linecap="round"/></g>
+<path d="M66-6q-40 12-92-1" fill="none" stroke="#748194" stroke-width="13" stroke-linecap="round"/>
+<g transform="translate(-50 -30)">
+<path d="M-31-8l-2-30 22 13M31-8l2-30-22 13" fill="#8f9bab"/><path d="M-27-13l-1-15 12 8M27-13l1-15-12 8" fill="#d9b3b5"/>
+<ellipse rx="36" ry="28" fill="#9ba7b6"/><ellipse cy="12" rx="16" ry="11" fill="#e4e8ec"/>
+<path d="M-20-1q7 6 14 0M6-1q7 6 14 0" fill="none" stroke="#3a4350" stroke-width="2.6" stroke-linecap="round"/>
+<use href="#nose" y="6" fill="#c9868b"/><use href="#mouth" y="10" stroke="#59636f"/><use href="#whisk" y="3" stroke="#e4e8ec"/>
+</g>
+<text x="0" y="-72" font-size="17" fill="#2f4858" font-style="italic">z z</text>
+<g class="say" transform="translate(-58 -88)"><use href="#bubble"/><text y="6" text-anchor="middle" font-size="17" fill="#3b3a4a">呼噜</text></g>
+</g>
+
+<!-- 3 black kitten in a box -->
+<g class="cat" transform="translate(140 400)">
+<g transform="translate(0 -84)">
+<path d="M-32-6l-4-34 25 15M32-6l4-34-25 15" fill="#26262f"/><path d="M-28-13l-2-16 13 9M28-13l2-16-13 9" fill="#6d5560"/>
+<ellipse rx="37" ry="31" fill="#2c2c36"/>
+<g class="eyes slow"><ellipse cx="-14" rx="8" ry="8.5" fill="#f2cf4a"/><ellipse cx="14" rx="8" ry="8.5" fill="#f2cf4a"/><ellipse cx="-14" rx="2.8" ry="7" fill="#1a1a20"/><ellipse cx="14" rx="2.8" ry="7" fill="#1a1a20"/><use href="#glint"/></g>
+<use href="#nose" y="10" fill="#8d6b76"/><use href="#mouth" y="14" stroke="#70707e"/><use href="#whisk" y="6" stroke="#8c8c9a"/>
+</g>
+<path d="M-78-66h156v66H-78z" fill="#c79a63"/><path d="M-78-66l-18 20 20 8M78-66l18 20-20 8" fill="#b3854e"/><path d="M-78-66h156v9H-78z" fill="#a87a45"/>
+<path d="M-12-57h24v24h-24z" fill="#dcb886"/>
+<ellipse cx="-25" cy="-62" rx="11" ry="8" fill="#2c2c36"/><ellipse cx="25" cy="-62" rx="11" ry="8" fill="#2c2c36"/>
+<g class="say" transform="translate(64 -132)"><use href="#bubble"/><text y="6" text-anchor="middle" font-size="17" fill="#3b3a4a">喵？</text></g>
+</g>
+
+<!-- 4 calico playing with yarn -->
+<g class="cat" transform="translate(440 430)">
+<path class="tail" d="M68-34q34-12 26-52" fill="none" stroke="#3a3338" stroke-width="12" stroke-linecap="round" style="transform-origin:0 100%"/>
+<path d="M-52-10q2-46 60-48 66-2 66 52 0 8-10 8H-44q-9 0-8-12z" fill="#fbf6ee"/>
+<path d="M14-58q34-2 48 20-18 18-40 6-14-10-8-26z" fill="#e28f45"/><path d="M58-38q18 14 16 36H52q-8-22 6-36z" fill="#3a3338"/>
+<path d="M-40-4h-34M-28 0h-30" stroke="#fbf6ee" stroke-width="14" stroke-linecap="round"/>
+<g transform="translate(-34 -54)">
+<path d="M-32-8l-3-32 24 14" fill="#e28f45"/><path d="M32-8l3-32-24 14" fill="#3a3338"/><path d="M-28-14l-2-16 13 9M28-14l2-16-13 9" fill="#f3b9b4"/>
+<ellipse rx="37" ry="30" fill="#fbf6ee"/><path d="M-37 0q0-30 34-30-2 26-14 30-10 4-20 0z" fill="#e28f45"/><path d="M37 0Q37-29 8-29q0 22 12 28 8 4 17 1z" fill="#3a3338"/>
+<g class="eyes"><g fill="#2d3b2b"><use href="#face" y="3"/></g><use href="#glint" y="3"/></g>
+<use href="#nose" y="10" fill="#e08a86"/><use href="#mouth" y="14" stroke="#8a7a72"/><use href="#whisk" y="6" stroke="#b9aea2"/>
+</g>
+<g class="ball"><path d="M-108 2q-44 14-78-2t-64 4" fill="none" stroke="#c94f5d" stroke-width="3"/><circle cx="-100" cy="-14" r="21" fill="#d9606d"/><path d="M-118-22q18-12 36 2M-120-10q20-12 40 2M-112 2q14-12 28-2M-108-32q-10 18 0 36M-92-32q10 18 0 36" fill="none" stroke="#b5404e" stroke-width="2.4" stroke-linecap="round"/></g>
+<g class="say" transform="translate(30 -106)"><use href="#bubble"/><text y="6" text-anchor="middle" font-size="17" fill="#3b3a4a">我的！</text></g>
+</g>
+
+<!-- 5 cream point cat, sitting -->
+<g class="cat" transform="translate(780 418)">
+<path class="tail" d="M-30-12q-46 6-44-34 1-14 12-14" fill="none" stroke="#6f5648" stroke-width="12" stroke-linecap="round" style="transform-origin:100% 100%"/>
+<path d="M-38 0q-8-76 38-80 46 4 38 80z" fill="#f0e2cd"/>
+<path d="M-14-2v-34M14-2v-34" stroke="#d9c6aa" stroke-width="3" stroke-linecap="round"/>
+<ellipse cx="-15" cy="-4" rx="15" ry="8" fill="#6f5648"/><ellipse cx="15" cy="-4" rx="15" ry="8" fill="#6f5648"/>
+<path d="M-24-72q24 16 48 0" fill="none" stroke="#4d8fa0" stroke-width="7" stroke-linecap="round"/><circle cy="-60" r="6" fill="#f2cf4a"/>
+<g transform="translate(0 -102)">
+<path d="M-32-8l-4-36 26 17M32-8l4-36-26 17" fill="#6f5648"/><path d="M-28-15l-2-18 14 11M28-15l2-18-14 11" fill="#b08e82"/>
+<ellipse rx="38" ry="31" fill="#f0e2cd"/><ellipse cy="9" rx="23" ry="20" fill="#7d6252"/>
+<g class="eyes slow"><ellipse cx="-16" cy="-2" rx="7" ry="7.5" fill="#4aa0cf"/><ellipse cx="16" cy="-2" rx="7" ry="7.5" fill="#4aa0cf"/><circle cx="-16" cy="-2" r="3.6" fill="#1d2b36"/><circle cx="16" cy="-2" r="3.6" fill="#1d2b36"/></g>
+<use href="#nose" y="9" fill="#3d2d25"/><use href="#mouth" y="13" stroke="#3d2d25"/><use href="#whisk" y="6" stroke="#cbb89d"/>
+</g>
+<g class="say" transform="translate(-20 -166)"><use href="#bubble"/><text y="6" text-anchor="middle" font-size="17" fill="#3b3a4a">开饭？</text></g>
+</g>
+</svg>
+
+<ul>
+<li><b>橘子</b><span>三岁，负责看窗外的鸟</span></li>
+<li><b>石头</b><span>五岁，一天睡十八个小时</span></li>
+<li><b>煤球</b><span>八个月，有箱子就要进去</span></li>
+<li><b>年糕</b><span>一岁，毛线球是它的</span></li>
+<li><b>可可</b><span>四岁，到点就来催饭</span></li>
+</ul>
+
+<footer>照片太占地方，就画下来了。</footer>
+</main>
+<script>
+document.querySelectorAll('.cat').forEach(function(c){c.addEventListener('click',function(){c.classList.add('on');clearTimeout(c.t);c.t=setTimeout(function(){c.classList.remove('on')},1400)})});
+</script>
+</body>
+</html>
