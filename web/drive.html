@@ -1,6 +1,13 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+<!-- vary: 私人网盘 | 家庭网盘 | 文件中心 | 我的云盘 | 共享文件 | 资料库 -->
+<!-- vary: 登录后查看文件 | 请先登录 | 使用你的账号登录 | 登录以继续 -->
+<!-- vary: 本站不开放注册，账号由管理员分配 | 没有账号请联系管理员 | 仅限内部使用 | 忘记密码请联系管理员 -->
+<!-- vary: 七天内自动登录 | 记住我 | 保持登录 -->
+<!-- vary: #2563a8 | #1f7a5c | #6a4fa3 | #a8552a | #35566f -->
+<!-- vary: #e8edf3 | #eaf1ed | #efecf4 | #f2ede6 -->
+<!-- vary: max-width:380px | max-width:400px | max-width:360px -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex">
@@ -23,8 +30,8 @@ input:focus-visible,button:focus-visible{outline:3px solid #2563a84d;outline-off
 .row{display:flex;align-items:center;gap:8px;margin-bottom:18px;color:#5d6b7b;font-size:14px}
 .row label{margin:0}
 .go{width:100%;height:44px;border:0;border-radius:8px;background:#2563a8;color:#fff;font:inherit;font-weight:600;cursor:pointer}
-.go:hover{background:#1d5190}
-.go:disabled{background:#8aa8c8;cursor:default}
+.go:hover{filter:brightness(.9)}
+.go:disabled{opacity:.55;cursor:default}
 #msg{min-height:22px;margin-top:12px;color:#b3261e;font-size:14px}
 footer{margin-top:16px;text-align:center;color:#5d6b7b;font-size:13px}
 </style>
